@@ -1,0 +1,8 @@
+# Build artifacts
+snake
+snake-local
+test-rules
+*.o
+
+# Editor / language server cache
+.cache/
