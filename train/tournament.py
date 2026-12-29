@@ -15,6 +15,7 @@ RESULT_RE = re.compile(r"result:\s+A W=(\d+)\s+D=(\d+)\s+L=(\d+)\s+score=([0-9.]
 TURNS_RE = re.compile(r"avg turns:\s+([0-9.]+)")
 SPEED_A_RE = re.compile(r"A speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
 SPEED_B_RE = re.compile(r"B speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
+BENCH_NPS_RE = re.compile(r"bench:.*nps=(\d+)")
 
 
 def parse_contender(raw: str) -> tuple[str, str]:
@@ -51,13 +52,23 @@ def fit_elo(names: list[str], wins: list[list[float]], games: list[list[int]], a
     return {names[i]: max(-1000.0, min(1000.0, ratings[i] - base)) for i in range(n)}
 
 
+def calibrate_nps(bin_path: str, path: str, seed: int) -> int:
+    cmd = [bin_path, "--a", path, "--bench", "--depth", "20", "--nodes", "12000", "--seed", str(seed)]
+    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    m = BENCH_NPS_RE.search(proc.stdout)
+    if not m:
+        raise RuntimeError(f"Could not parse bench output for {path}:\n{proc.stdout}")
+    return int(m.group(1))
+
+
 def run_arena_shard(
     bin_path: str,
     path_a: str,
     path_b: str,
     games: int,
     depth: int,
-    nodes: int,
+    nodes_a: int,
+    nodes_b: int,
     time_ms: int,
     max_turns: int,
     seed: int,
@@ -72,8 +83,10 @@ def run_arena_shard(
         str(games),
         "--depth",
         str(depth),
-        "--nodes",
-        str(nodes),
+        "--nodes-a",
+        str(nodes_a),
+        "--nodes-b",
+        str(nodes_b),
         "--time-ms",
         str(time_ms),
         "--max-turns",
@@ -103,6 +116,17 @@ def main() -> None:
     ap.add_argument("--depth", type=int, default=4)
     ap.add_argument("--nodes", type=int, default=0)
     ap.add_argument("--time-ms", type=int, default=0)
+    ap.add_argument(
+        "--calibrate-ms",
+        type=float,
+        default=0.0,
+        help="Auto-calibrate per-contender --nodes budgets to match MS on this CPU (uses full workers, zero jitter)",
+    )
+    ap.add_argument(
+        "--gauntlet",
+        action="store_true",
+        help="Play only contenders[1:] vs contenders[0] instead of full round-robin",
+    )
     ap.add_argument("--max-turns", type=int, default=400)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument(
@@ -118,6 +142,9 @@ def main() -> None:
     if args.games < 2 or args.games % 2 != 0:
         raise SystemExit("--games must be an even integer >= 2")
 
+    if args.calibrate_ms > 0.0 and args.time_ms > 0:
+        raise SystemExit("Pass either --calibrate-ms or --time-ms, not both")
+
     cpus = os.cpu_count() or 4
     if args.workers > 0:
         workers = args.workers
@@ -130,12 +157,30 @@ def main() -> None:
     names = [p[0] for p in parsed]
     paths = [p[1] for p in parsed]
     n = len(names)
+
+    node_budgets = [args.nodes] * n
+    if args.calibrate_ms > 0.0:
+        print(f"calibrating per-contender budgets for {args.calibrate_ms:.1f} ms equivalent:", flush=True)
+        for i in range(n):
+            nps = calibrate_nps(args.bin, paths[i], args.seed + 90000 + i * 31)
+            bud = max(100, int(round(nps * args.calibrate_ms / 1000.0)))
+            node_budgets[i] = bud
+            print(f"  {names[i]}: {nps:,} nps -> {bud:,} nodes/move", flush=True)
+        print(flush=True)
+
     pairs_total = args.games // 2
-    num_pairs = n * (n - 1) // 2
-    # Shard each matchup so even 1v1 matches utilize all workers; keep exact pair seeds.
-    shards_per_match = max(1, min(pairs_total, (workers + num_pairs - 1) // num_pairs))
-    if num_pairs == 1:
-        shards_per_match = max(1, min(pairs_total, workers))
+    match_order: list[tuple[int, int]] = []
+    if args.gauntlet:
+        for j in range(1, n):
+            match_order.append((0, j))
+    else:
+        for i in range(n):
+            for j in range(i + 1, n):
+                match_order.append((i, j))
+    num_pairs = len(match_order)
+    # Fine balanced sharding (~4 shards/worker) prevents tail-wave idle cores.
+    target_shards = max(num_pairs, workers * 4)
+    shards_per_match = max(1, min(pairs_total, (target_shards + num_pairs - 1) // num_pairs))
 
     w_mat = [[0] * n for _ in range(n)]
     d_mat = [[0] * n for _ in range(n)]
@@ -147,33 +192,37 @@ def main() -> None:
     spd_wt = [0.0] * n
 
     mode = f"depth={args.depth}"
-    if args.nodes > 0:
+    if args.calibrate_ms > 0.0:
+        mode += f" calibrate_ms={args.calibrate_ms:g}"
+    elif args.nodes > 0:
         mode += f" nodes={args.nodes}"
     if args.time_ms > 0:
         mode += f" time_ms={args.time_ms}"
-    print(f"tournament: {n} contenders, {args.games} mirrored games/pair ({mode}, workers={workers})\n")
+    if args.gauntlet:
+        mode += " gauntlet"
+    print(f"tournament: {n} contenders ({num_pairs} pairs), {args.games} mirrored games/pair ({mode}, workers={workers})\n", flush=True)
 
     # Build all shard jobs across every matchup so workers stay saturated.
     jobs: list[tuple[int, int, int, int]] = []
-    match_order: list[tuple[int, int]] = []
-    pair_idx = 0
-    for i in range(n):
-        for j in range(i + 1, n):
-            match_order.append((i, j))
-            base_seed = args.seed + pair_idx * max(10000, args.games * 2)
-            base_p, rem_p = divmod(pairs_total, shards_per_match)
-            p_off = 0
-            for s in range(shards_per_match):
-                ps = base_p + (1 if s < rem_p else 0)
-                if ps == 0:
-                    continue
-                jobs.append((i, j, ps * 2, base_seed + p_off * 2))
-                p_off += ps
-            pair_idx += 1
+    match_shard_counts: dict[tuple[int, int], int] = {}
+    for pair_idx, (i, j) in enumerate(match_order):
+        base_seed = args.seed + pair_idx * max(10000, args.games * 2)
+        base_p, rem_p = divmod(pairs_total, shards_per_match)
+        p_off = 0
+        cnt = 0
+        for s in range(shards_per_match):
+            ps = base_p + (1 if s < rem_p else 0)
+            if ps == 0:
+                continue
+            jobs.append((i, j, ps * 2, base_seed + p_off * 2))
+            p_off += ps
+            cnt += 1
+        match_shard_counts[(i, j)] = cnt
 
     match_agg: dict[tuple[int, int], list[float]] = {
         k: [0.0] * 9 for k in match_order
     }  # aw, dr, al, turns_sum, g_sum, anpm_wt, anps_wt, bnpm_wt, bnps_wt
+    match_done: dict[tuple[int, int], int] = {k: 0 for k in match_order}
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {
@@ -184,7 +233,8 @@ def main() -> None:
                 paths[j],
                 g_shard,
                 args.depth,
-                args.nodes,
+                node_budgets[i],
+                node_budgets[j],
                 args.time_ms,
                 args.max_turns,
                 s_seed,
@@ -205,18 +255,22 @@ def main() -> None:
             agg[6] += anps * wt
             agg[7] += bnpm * wt
             agg[8] += bnps * wt
+            match_done[(i, j)] += 1
+            if match_done[(i, j)] == match_shard_counts[(i, j)]:
+                tw, td, tl = int(agg[0]), int(agg[1]), int(agg[2])
+                tg = max(1, tw + td + tl)
+                sc = (tw + 0.5 * td) / tg
+                ci95 = 1.96 * math.sqrt(sc * (1.0 - sc) / tg)
+                at = agg[3] / max(1.0, agg[4])
+                print(
+                    f"  {names[i]} vs {names[j]}: W={tw} D={td} L={tl} "
+                    f"({100.0 * sc:.2f}% +/- {100.0 * ci95:.2f}%, avg_turns={at:.1f})",
+                    flush=True,
+                )
 
     for i, j in match_order:
         agg = match_agg[(i, j)]
         aw, dr, al = int(agg[0]), int(agg[1]), int(agg[2])
-        tot_g = max(1, aw + dr + al)
-        sc = (aw + 0.5 * dr) / tot_g
-        ci95 = 1.96 * math.sqrt(sc * (1.0 - sc) / tot_g)
-        avg_t = agg[3] / max(1.0, agg[4])
-        print(
-            f"  {names[i]} vs {names[j]}: W={aw} D={dr} L={al} "
-            f"({100.0 * sc:.2f}% +/- {100.0 * ci95:.2f}%, avg_turns={avg_t:.1f})"
-        )
 
         w_mat[i][j], d_mat[i][j], l_mat[i][j] = aw, dr, al
         w_mat[j][i], d_mat[j][i], l_mat[j][i] = al, dr, aw
@@ -232,25 +286,29 @@ def main() -> None:
         nps_acc[j] += agg[8]
         spd_wt[j] += tot_wt
 
-    elos = fit_elo(names, pts, gms, anchor="hce")
+    anchor = "hce" if "hce" in names else names[0]
+    elos = fit_elo(names, pts, gms, anchor=anchor)
 
-    # Pairwise matrix (row score % against col).
-    col_w = max(8, max(len(nm) for nm in names) + 2)
-    print("\nPairwise score% (row vs col):")
-    header = " " * col_w + "".join(f"{nm:>{col_w}}" for nm in names)
-    print(header)
-    for i in range(n):
-        row = f"{names[i]:<{col_w}}"
-        for j in range(n):
-            if i == j:
-                row += f"{'-':>{col_w}}"
-            else:
-                pct = 100.0 * pts[i][j] / max(1, gms[i][j])
-                row += f"{pct:>{col_w - 1}.1f}%"
-        print(row)
+    if not args.gauntlet:
+        # Pairwise matrix (row score % against col).
+        col_w = max(8, max(len(nm) for nm in names) + 2)
+        print("\nPairwise score% (row vs col):")
+        header = " " * col_w + "".join(f"{nm:>{col_w}}" for nm in names)
+        print(header)
+        for i in range(n):
+            row = f"{names[i]:<{col_w}}"
+            for j in range(n):
+                if i == j:
+                    row += f"{'-':>{col_w}}"
+                else:
+                    pct = 100.0 * pts[i][j] / max(1, gms[i][j])
+                    row += f"{pct:>{col_w - 1}.1f}%"
+            print(row)
+    else:
+        col_w = max(8, max(len(nm) for nm in names) + 2)
 
     # Standings ranked by Elo.
-    print("\nStandings (Elo anchored at hce = 0.0):")
+    print(f"\nStandings (Elo anchored at {anchor} = 0.0):")
     print(f"{'Contender':<{col_w}} {'W':>5} {'D':>5} {'L':>5} {'Score%':>7} {'Elo':>7} {'Nodes/mv':>9} {'Nodes/s':>11}")
     order = sorted(range(n), key=lambda i: elos[names[i]], reverse=True)
     for i in order:

@@ -35,6 +35,7 @@ struct search_result {
 
 void tt_init(void);
 void tt_clear(void);
+void tt_set_slot(i32 slot);
 void search_set_threads(i32 threads);
 i32 search_get_threads(void);
 void search_set_tactical_ext(bool enable);

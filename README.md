@@ -70,15 +70,15 @@ Once enough shards accumulate in `collector_data/approved/` (aim for several mil
    ```
    The trainer automatically runs `./nnue-check` parity at the end. (Pass `--topo-cache-dir data/.topo_cache_v6` to stream large corpora straight to VRAM in low RAM. To warm-start instead of training fresh, add `--init-pt data/nnue_v6_256_g11w_l72.pt` with a lower `--lr`, e.g. `1e-4`. For mixed-depth datasets, pass `--data-weights` and `--file-lambdas` in the same order as `--data`.)
 
-2. **Benchmark at both equal depth and equal time** (never promote on `val_loss` alone):
+2. **Benchmark at both equal depth and equal-time-equivalent** (never promote on `val_loss` alone; prefer `--calibrate-ms 10` over `--time-ms 10` for full-CPU, zero-jitter runs, and `--gauntlet` when screening multiple candidates against the champion):
    ```bash
    .venv/bin/python -u train/tournament.py \
-     data/nnue_v6_256_g12w_l72.bin data/nnue_v6_256_g11w_l72.bin \
-     --games 200 --depth 4 --workers 20
+     data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin \
+     --games 200 --depth 4 --gauntlet --workers 20
 
    .venv/bin/python -u train/tournament.py \
-     data/nnue_v6_256_g12w_l72.bin data/nnue_v6_256_g11w_l72.bin \
-     --games 400 --depth 20 --time-ms 10 --workers 8
+     data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin \
+     --games 400 --depth 20 --calibrate-ms 10 --gauntlet
    ```
 
 3. **Promote if stronger:**

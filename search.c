@@ -49,6 +49,20 @@ struct tt_entry {
 
 static_assert(sizeof(struct tt_entry) == 16);
 
+struct tt_slot {
+	struct tt_entry *table;
+	u32 size;
+	u32 mask;
+	u8 gen;
+	const struct nnue_net *owner_net;
+	u32 owner_flags;
+	i32 owner_contempt;
+	bool reuse_valid;
+};
+
+static struct tt_slot g_tt_slots[2];
+static i32 g_tt_cur_slot = 0;
+
 static struct tt_entry *tt = nullptr;
 static u32 tt_size = 0;
 static u32 tt_mask = 0;
@@ -61,9 +75,40 @@ static u32 g_tt_owner_flags = 0;
 static i32 g_tt_owner_contempt = 0;
 static bool g_tt_reuse_valid = false;
 
+static void tt_save_slot(void)
+{
+	struct tt_slot *s = &g_tt_slots[g_tt_cur_slot];
+	s->table = tt;
+	s->size = tt_size;
+	s->mask = tt_mask;
+	s->gen = tt_gen;
+	s->owner_net = g_tt_owner_net;
+	s->owner_flags = g_tt_owner_flags;
+	s->owner_contempt = g_tt_owner_contempt;
+	s->reuse_valid = g_tt_reuse_valid;
+}
+
+static void tt_load_slot(i32 slot)
+{
+	struct tt_slot *s = &g_tt_slots[slot];
+	g_tt_cur_slot = slot;
+	tt = s->table;
+	tt_size = s->size;
+	tt_mask = s->mask;
+	tt_gen = s->gen ? s->gen : 1;
+	g_tt_owner_net = s->owner_net;
+	g_tt_owner_flags = s->owner_flags;
+	g_tt_owner_contempt = s->owner_contempt;
+	g_tt_reuse_valid = s->reuse_valid;
+}
+
 static void tt_free(void)
 {
-	free(tt);
+	tt_save_slot();
+	for (int i = 0; i < 2; i++) {
+		free(g_tt_slots[i].table);
+		g_tt_slots[i] = (struct tt_slot){ 0 };
+	}
 	tt = nullptr;
 	tt_size = 0;
 	tt_mask = 0;
@@ -81,10 +126,22 @@ static void tt_ensure_size(u32 wanted)
 	tt_size = wanted;
 	tt_mask = wanted - 1;
 	tt_gen = 1;
+	g_tt_reuse_valid = false;
+	tt_save_slot();
 	if (!g_tt_atexit) {
 		atexit(tt_free);
 		g_tt_atexit = true;
 	}
+}
+
+void tt_set_slot(i32 slot)
+{
+	if (slot < 0 || slot > 1 || slot == g_tt_cur_slot)
+		return;
+	tt_save_slot();
+	tt_load_slot(slot);
+	if (!tt)
+		tt_ensure_size(TT_DEFAULT_SIZE);
 }
 
 static inline u64 tt_pack(i32 score, i32 depth, u8 flag, u8 gen, enum square best_w, enum square best_b)

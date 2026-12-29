@@ -3,7 +3,7 @@
 ## Current Status
 - C23 Battlesnake Duels engine (2 snakes, 11×11 standard rules, no hazards/wrap/random search food spawns).
 - Git repo: pushed on `main` (SHA-256 object format at `https://github.com/tjnorwat/c_snake.git`); do not commit or push unless asked.
-- Active server evaluator: **`SNN6-256` NNUE** (`data/nnue_v6_256_g11w_l72.bin` by default in `main.c`/`server.c`; override with `--nnue PATH` or `--hce`, `--port`, `--depth`, `--time-ms`, `--threads`, `--log-dir DIR` / `--no-log`, default `300 ms` / max depth `20` / `20` Lazy SMP threads, `SEARCH_DEFAULT_FLAGS` = `0x7E8`, live Duel logging to `logs/live_games/`).
+- Active server evaluator: **`SNN6-256` NNUE** (`data/nnue_v6_256_g11w_l72.bin` by default in `main.c`/`server.c`; override with `--nnue PATH` or `--hce`, `--port`, `--depth`, `--time-ms`, `--threads`, `--contempt N` [live default `80`; `search.c` global default stays `0`], `--log-dir DIR` / `--no-log`, default `300 ms` / max depth `20` / `20` Lazy SMP threads, `SEARCH_DEFAULT_FLAGS` = `0x7E8`, live Duel logging to `logs/live_games/`).
 - Target goal: replace HCE with a learned NNUE model trained from self-play once promoted via equal-depth **and** equal-time arena benchmarks.
 
 ## Key Commands
@@ -30,12 +30,12 @@ make tools server local
 .venv/bin/python -u train/train_nnue_v7.py --data data/gen7_v4_d4_20k_v2.bin data/gen7_v4_eg25_20k_v2.bin data/gen7_v4_d6_2500_v2.bin data/gen8_v5_d4_20k_v2.bin data/gen8_v5_eg25_20k_v2.bin data/gen8_v5_d6_5000_v2.bin data/gen9_v6_d4_25k_v2.bin data/gen9_v6_eg25_25k_v2.bin data/gen9_v6_d6_5000_v2.bin data/gen9_v6_eg25_d6_4000_v2.bin --topo-cache /tmp/topo_v7_g9.npz --ft-size 256 --out-bin data/nnue_v7_256_g9_l55.bin --out-pt data/nnue_v7_256_g9_l55.pt --epochs 14 --batch-size 16384 --lr 3.5e-4 --weight-decay 5e-3 --lambda-eval 0.55 --bucket-power 0.15 --amp bf16
 .venv/bin/python -u train/train_nnue_v8.py --data data/gen7_v4_d4_20k_v2.bin data/gen7_v4_eg25_20k_v2.bin data/gen7_v4_d6_2500_v2.bin data/gen8_v5_d4_20k_v2.bin data/gen8_v5_eg25_20k_v2.bin data/gen8_v5_d6_5000_v2.bin data/gen9_v6_d4_25k_v2.bin data/gen9_v6_eg25_25k_v2.bin data/gen9_v6_d6_5000_v2.bin data/gen9_v6_eg25_d6_4000_v2.bin data/gen10_v6s_d4_25k_v2.bin data/gen10_v6s_eg25_25k_v2.bin data/gen10_v6s_d6_6000_v2.bin data/gen10_v6s_eg25_d6_5000_v2.bin --topo-cache data/.topo_v7_g10.npz --ft-size 256 --out-bin data/nnue_v8_256_g10_l55.bin --out-pt data/nnue_v8_256_g10_l55.pt --epochs 14 --batch-size 16384 --lr 3.5e-4 --weight-decay 5e-3 --lambda-eval 0.55 --bucket-power 0.15 --amp bf16
 
-# 1v1 mirrored match & parallel round-robin tournament (anchored HCE Elo = 0)
-# tournament.py shards mirrored pairs across --workers (auto: 8 for --time-ms, up to 20 otherwise)
-./arena --a data/nnue_v3_g4_pure.bin --b data/nnue_v3_all_pure.bin --games 120 --depth 20 --time-ms 10
-.venv/bin/python -u train/tournament.py data/nnue_v3_g4_pure.bin data/nnue_v3_all_pure.bin --games 200 --depth 20 --time-ms 10 --workers 8
+# 1v1 mirrored match & parallel tournament (prefer --calibrate-ms over --time-ms for full-CPU zero-jitter evals)
+# tournament.py uses fine balanced sharding (~4 shards/worker); --gauntlet tests contenders[1:] vs contenders[0] only
+./arena --a data/nnue_v6_256_g11w_l72.bin --b data/nnue_v6_384_g10_l55.bin --games 120 --depth 20 --nodes-a 16000 --nodes-b 13600
+.venv/bin/python -u train/tournament.py data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin --games 400 --depth 20 --calibrate-ms 10 --gauntlet
+.venv/bin/python -u train/tournament.py data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin --games 400 --depth 20 --calibrate-ms 10
 .venv/bin/python -u train/tournament.py hce data/nnue_gen1_pure.bin data/nnue_v2_all_pure.bin data/nnue_v3_all_pure.bin data/nnue_v3_g4_pure.bin --games 200 --depth 4 --workers 20
-.venv/bin/python -u train/tournament.py hce data/nnue_gen1_pure.bin data/nnue_v2_all_pure.bin data/nnue_v3_all_pure.bin data/nnue_v3_g4_pure.bin --games 120 --depth 20 --time-ms 3 --workers 8
 ```
 
 ## Non-Obvious Invariants & Traps
@@ -56,7 +56,7 @@ make tools server local
 - **NNUE SIMD (`nnue.c`, `Makefile`):** `ARCH ?= native` (`make selfplay ARCH=x86-64-v3` for portable AVX2). Full AVX-512BW/VNNI, AVX2, and scalar paths for `SNN1`–`SNN8`/`SNN8s`, verified bit-exact across all 3 ISAs (`avx512 == avx2 == scalar` on 12 models × 1,024 pos, plus bit-exact `TRV2` self-play SHA-256).
 - **Distributed collector (`train/collector_server.py`, `contributor_worker.py`, `verify_shard.py`):** Token-authenticated `/job`, `/eval` (auto-updating weights in contributors), `/seed-pack`, `/upload`, `/upload-seeds`; strict `X-Job-Meta` validation; fail-fast missing/empty `--tokens`; atomic `.tmp` writes; `approved_stats.json` separated from `state.json`.
 - **Training environment:** `.venv/` uses `torch 2.16.0+cu132` + `numpy 2.5.5` on an RTX 5080 (Python 3.14.10). Split validation strictly by `game_id`. `train_nnue_v6.py` and `train_nnue_v8.py` support `--topo-cache-dir` via `train/stream_trv2.py` (parallel per-file `D4`-invariant topology cache + direct-to-VRAM streaming, `< 2 GiB` host RAM peak even for `58.25M` pos; `68` files cached in `87s`, streamed in `3.1–4.0s`). `v4` accepts `--data-v2` to append `TRV2` files; `v5`–`v8` train on `TRV2` (`192` B) and support `--ft-size 256|384`, `--data-weights`, `--file-lambdas`, `--bucket-power` (`v5` also has `--warm-start-v4`). Note: `192 = 3 × 64`, so never auto-detect `TRV2` vs `TRV1` by file size modulo.
-- **Comparing new NNUE architectures:** bump `NNUE_VERSION` (or magic) for breaking binary layouts instead of overwriting `SNN1`–`SNN8`. Judge candidates via `train/tournament.py` at **both** equal depth and equal `--time-ms`, never on `val_loss` alone.
+- **Comparing new NNUE architectures / validation workflow:** bump `NNUE_VERSION` (or magic) for breaking binary layouts instead of overwriting `SNN1`–`SNN8`. Judge candidates via `train/tournament.py` at **both** equal depth and equal-time-equivalent (**prefer `--calibrate-ms 10`** over `--time-ms 10` — auto-calibrates per-contender `--nodes-a`/`--nodes-b` via `arena --bench`, runs full `20` workers with fine sharding and zero timer jitter; use `--gauntlet` vs the champion for screening and full round-robin only for top 3–4 finalists). Never judge on `val_loss` alone. `arena` isolates Player A/B via dual TT slots (`tt_set_slot(0|1)`) with `contempt=0`; keep `search.c` global default `contempt=0` so `selfplay`/`arena`/tests stay pure zero-sum.
 
 ## Current Baseline Numbers
 - **Tests:** `make test` → 34/34 passed (ASan + UBSan, includes parity trap, opponent-tail cutoff, split-chamber trap, bucket `8`/`9` routing, starvation boundary, `SEARCH_DEFAULT_FLAGS` exactness + 4-thread SMP + inverted-window guard, 4-thread Lazy SMP exact minimax parity for `SNN3`–`SNN8`, and `BSLD` seed round-trip + live-game `TRV2` logger); `./nnue-check` → `max_abs_diff=0` (`SNN1`–`SNN8`; `SNN8`/`SNN8s` verified `vnni` ↔ `avx512bw` ↔ `scalar` ↔ Python on 1,024 real `eg25` pos).

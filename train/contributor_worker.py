@@ -90,9 +90,15 @@ def resolve_eval_path(base: str, args: argparse.Namespace, job: dict) -> Path:
     return target
 
 
-def run_one_job(args: argparse.Namespace) -> None:
+def run_one_job(args: argparse.Namespace) -> bool:
     base = args.server.rstrip("/")
-    job = http_get_json(f"{base}/job", args.token)
+    try:
+        job = http_get_json(f"{base}/job", args.token)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 410:
+            print("no jobs remaining (server reached max_jobs); exiting", flush=True)
+            return False
+        raise SystemExit(f"job request failed ({exc.code}): {exc.read().decode('utf-8', errors='replace')}")
 
     nnue_path = resolve_eval_path(base, args, job)
     local_sha = str(job["eval_sha256"])
@@ -171,7 +177,7 @@ def run_one_job(args: argparse.Namespace) -> None:
 
         if args.dry_run:
             print(f"dry-run: generated {len(raw) // 192} positions ({len(gz)} B gz, sha={raw_sha[:12]}...)")
-            return
+            return True
 
         req = urllib.request.Request(
             f"{base}/upload",
@@ -191,6 +197,7 @@ def run_one_job(args: argparse.Namespace) -> None:
                 print(f"uploaded: {r.status} {r.read().decode('utf-8')}")
         except urllib.error.HTTPError as exc:
             raise SystemExit(f"upload failed ({exc.code}): {exc.read().decode('utf-8', errors='replace')}")
+        return True
 
 
 def main() -> None:
@@ -209,7 +216,8 @@ def main() -> None:
 
     done = 0
     while args.jobs == 0 or done < args.jobs:
-        run_one_job(args)
+        if not run_one_job(args):
+            break
         done += 1
 
 

@@ -83,6 +83,7 @@ class CollectorState:
         self.food_boost_min = args.food_boost_min
         self.food_boost_until_len = args.food_boost_until_len
         self.record_min_len = args.record_min_len
+        self.max_jobs = max(0, args.max_jobs)
         self.tokens: dict[str, str] = {}
         if args.tokens is not None:
             if not args.tokens.is_file():
@@ -109,10 +110,18 @@ class CollectorState:
             self.next_seed = int(st.get("next_seed", args.seed_start))
             self.next_game_offset = int(st.get("next_game_offset", 0))
             self.quarantined_shards = int(st.get("quarantined_shards", 0))
+            self.wave_eval_sha256 = str(st.get("wave_eval_sha256", ""))
+            self.wave_jobs_assigned = int(st.get("wave_jobs_assigned", 0))
+            if args.reset_jobs or self.wave_eval_sha256 != self.eval_sha256:
+                self.wave_eval_sha256 = self.eval_sha256
+                self.wave_jobs_assigned = 0
+                self._save_locked()
         else:
             self.next_seed = args.seed_start
             self.next_game_offset = 0
             self.quarantined_shards = 0
+            self.wave_eval_sha256 = self.eval_sha256
+            self.wave_jobs_assigned = 0
             self._save_locked()
 
     def _read_approved_positions(self) -> int:
@@ -132,6 +141,8 @@ class CollectorState:
                     "next_seed": self.next_seed,
                     "next_game_offset": self.next_game_offset,
                     "quarantined_shards": self.quarantined_shards,
+                    "wave_eval_sha256": self.wave_eval_sha256,
+                    "wave_jobs_assigned": self.wave_jobs_assigned,
                 },
                 indent=2,
             ),
@@ -178,14 +189,18 @@ class CollectorState:
                 return name
         return None
 
-    def job_spec(self, assign: bool) -> dict:
+    def job_spec(self, assign: bool) -> dict | None:
         with self.lock:
+            if assign and self.max_jobs > 0 and self.wave_jobs_assigned >= self.max_jobs:
+                return None
             seed = self.next_seed
             game_offset = self.next_game_offset
             if assign:
                 self.next_seed += 100000003
                 self.next_game_offset += self.job_games
+                self.wave_jobs_assigned += 1
                 self._save_locked()
+            remaining = max(0, self.max_jobs - self.wave_jobs_assigned) if self.max_jobs > 0 else None
             return {
                 "eval_name": self.eval_path.name,
                 "eval_sha256": self.eval_sha256,
@@ -207,6 +222,9 @@ class CollectorState:
                 "record_min_len": self.record_min_len,
                 "has_seed_pack": self.seed_pack is not None,
                 "seed_pack_sha256": self.seed_pack_sha256,
+                "max_jobs": self.max_jobs,
+                "jobs_assigned": self.wave_jobs_assigned,
+                "jobs_remaining": remaining,
                 "quarantined_shards": self.quarantined_shards,
                 "approved_positions": self._read_approved_positions(),
             }
@@ -237,7 +255,18 @@ def make_handler(state: CollectorState):
                 if state.resolve_contributor(token) is None:
                     self._send_json(403, {"error": "invalid contributor token"})
                     return
-                self._send_json(200, state.job_spec(assign=True))
+                spec = state.job_spec(assign=True)
+                if spec is None:
+                    self._send_json(
+                        410,
+                        {
+                            "error": "max jobs reached",
+                            "max_jobs": state.max_jobs,
+                            "jobs_assigned": state.wave_jobs_assigned,
+                        },
+                    )
+                    return
+                self._send_json(200, spec)
                 return
             if self.path == "/eval":
                 token = self.headers.get("X-Contributor-Token", "")
@@ -388,6 +417,8 @@ def main() -> None:
     ap.add_argument("--tokens", type=Path, default=None, help="Optional JSON map {token: contributor_name}")
     ap.add_argument("--seed-pack", type=Path, default=None, help="Optional BSLD seed pack served at /seed-pack")
     ap.add_argument("--job-games", type=int, default=2000)
+    ap.add_argument("--max-jobs", type=int, default=0, help="Stop assigning jobs after N jobs for current eval (0=unlimited)")
+    ap.add_argument("--reset-jobs", action="store_true", help="Reset wave job counter to 0 on startup")
     ap.add_argument("--seed-start", type=int, default=500000)
     ap.add_argument("--depth", type=int, default=6)
     ap.add_argument("--depth-hi", type=int, default=0)
@@ -410,7 +441,9 @@ def main() -> None:
     print(
         f"collector listening on http://{args.host}:{args.port} "
         f"eval={state.eval_path.name} ({state.eval_sha256[:12]}...) "
-        f"dir={state.data_dir} seed_pack={'yes' if state.seed_pack else 'no'}",
+        f"dir={state.data_dir} seed_pack={'yes' if state.seed_pack else 'no'} "
+        f"max_jobs={state.max_jobs if state.max_jobs > 0 else 'unlimited'} "
+        f"(assigned={state.wave_jobs_assigned})",
         flush=True,
     )
     try:
