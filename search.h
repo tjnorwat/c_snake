@@ -41,6 +41,8 @@ void search_set_tactical_ext(bool enable);
 bool search_get_tactical_ext(void);
 void search_set_default_flags(u32 flags);
 u32 search_get_default_flags(void);
+void search_set_contempt(i32 contempt);
+i32 search_get_contempt(void);
 u64 hash_gamestate(const struct gamestate *state);
 
 i32 maximin(struct gamestate *state, i32 depth, i32 alpha, i32 beta, i32 ply);
@@ -53,3 +55,7 @@ struct search_result iterative_deepening_timed(struct gamestate *state, i32 max_
 struct search_result iterative_deepening_opts(struct gamestate *state, i32 max_depth,
 					      const struct nnue_net *net, u64 *out_nodes,
 					      i64 node_limit, i32 time_limit_ms, u32 flags);
+struct search_result iterative_deepening_opts_c(struct gamestate *state, i32 max_depth,
+						const struct nnue_net *net, u64 *out_nodes,
+						i64 node_limit, i32 time_limit_ms, u32 flags,
+						i32 contempt);

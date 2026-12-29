@@ -18,7 +18,7 @@ static u64 search_now_ns(void)
 
 /* Default 1M entries (16 MB); auto-grows to 4M entries (64 MB) for Lazy SMP threads >= 4. */
 constexpr u32 TT_DEFAULT_SIZE = 1u << 20;
-constexpr u32 TT_SMP_SIZE = 1u << 24;
+constexpr u32 TT_SMP_SIZE = 1u << 25;
 constexpr i32 MATE_BOUND = SCORE_MATE - 1000;
 constexpr i32 MAX_SEARCH_PLY = 128;
 constexpr i32 MAX_SEARCH_THREADS = 32;
@@ -55,8 +55,10 @@ static u32 tt_mask = 0;
 static u8 tt_gen = 1;
 static bool g_tt_atexit = false;
 static u32 g_default_flags = 0;
+static i32 g_default_contempt = 0;
 static const struct nnue_net *g_tt_owner_net = nullptr;
 static u32 g_tt_owner_flags = 0;
+static i32 g_tt_owner_contempt = 0;
 static bool g_tt_reuse_valid = false;
 
 static void tt_free(void)
@@ -186,13 +188,13 @@ void tt_clear(void)
 	}
 }
 
-static void tt_prepare(const struct nnue_net *net, u32 flags)
+static void tt_prepare(const struct nnue_net *net, u32 flags, i32 contempt)
 {
 	u32 key_flags = flags & (SEARCH_TACTICAL_EXT | SEARCH_CORRIDOR_EXT | SEARCH_CORRIDOR_BOTH_EXT |
 				 SEARCH_NASH_ROOT);
 
 	if ((flags & SEARCH_TT_REUSE) && g_tt_reuse_valid && net == g_tt_owner_net &&
-	    key_flags == g_tt_owner_flags) {
+	    key_flags == g_tt_owner_flags && contempt == g_tt_owner_contempt) {
 		tt_gen++;
 		if (tt_gen == 0) {
 			if (tt) {
@@ -205,7 +207,7 @@ static void tt_prepare(const struct nnue_net *net, u32 flags)
 		}
 		return;
 	}
-	/* Full clear when switching evaluators/extension semantics under reuse mode. */
+	/* Full clear when switching evaluators/extension/contempt semantics under reuse mode. */
 	if (flags & SEARCH_TT_REUSE) {
 		if (tt) {
 			for (u32 i = 0; i < tt_size; i++) {
@@ -216,12 +218,14 @@ static void tt_prepare(const struct nnue_net *net, u32 flags)
 		tt_gen = 1;
 		g_tt_owner_net = net;
 		g_tt_owner_flags = key_flags;
+		g_tt_owner_contempt = contempt;
 		g_tt_reuse_valid = true;
 		return;
 	}
 	tt_clear();
 	g_tt_owner_net = net;
 	g_tt_owner_flags = key_flags;
+	g_tt_owner_contempt = contempt;
 }
 
 static void xor_bb(u64 *key, const struct bitboard *bb, int kind)
@@ -432,6 +436,7 @@ struct search_ctx {
 	u64 deadline_ns;
 	_Atomic bool *stop_flag;
 	u32 flags;
+	i32 contempt;
 	bool aborted;
 	enum square killer_w[MAX_SEARCH_PLY];
 	enum square killer_b[MAX_SEARCH_PLY];
@@ -495,6 +500,15 @@ static inline bool search_should_abort(struct search_ctx *ctx)
 	return false;
 }
 
+static inline bool term_score_c(const struct gamestate *state, i32 ply, i32 contempt, i32 *score)
+{
+	if (!terminal_score(state, ply, score))
+		return false;
+	if (*score == 0)
+		*score = -contempt;
+	return true;
+}
+
 static i32 maximin_ex(struct gamestate *state, i32 depth, i32 alpha, i32 beta, i32 ply, i32 ext_used,
 		      struct search_ctx *ctx, const struct nnue_accumulator *acc)
 {
@@ -514,7 +528,7 @@ static i32 maximin_ex(struct gamestate *state, i32 depth, i32 alpha, i32 beta, i
 		return 0;
 	}
 
-	if (terminal_score(state, ply, &score))
+	if (term_score_c(state, ply, ctx->contempt, &score))
 		return score;
 
 	if (depth == 0)
@@ -579,7 +593,7 @@ static i32 maximin_ex(struct gamestate *state, i32 depth, i32 alpha, i32 beta, i
 			};
 
 			do_turn(state, m, &undo);
-			if (terminal_score(state, ply + 1, &score)) {
+			if (term_score_c(state, ply + 1, ctx->contempt, &score)) {
 				ctx->nodes++;
 				if (search_should_abort(ctx))
 					ctx->aborted = true;
@@ -776,7 +790,8 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 		enum square w_sq = wmoves.sq[wi];
 		const enum square *b_seq = bmoves.sq;
 		enum square b_ord[MAX_PSEUDO_MOVES];
-		bool can_cut_b = !use_nash && (wi > 0 || ((ctx->flags & SEARCH_ROOT_FL_CUT) && alpha > -SCORE_INF));
+		bool can_cut_b = !use_nash &&
+				 (wi > 0 || ((ctx->flags & SEARCH_ROOT_FL_CUT) && alpha > -SCORE_INF));
 		if (use_h2h && can_cut_b && bmoves.count > 1) {
 			for (u8 i = 0; i < bmoves.count; i++)
 				b_ord[i] = bmoves.sq[i];
@@ -800,7 +815,7 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 				i32 score;
 
 				do_turn(state, m, &undo);
-				if (terminal_score(state, 1, &score)) {
+				if (term_score_c(state, 1, ctx->contempt, &score)) {
 					ctx->nodes++;
 					if (search_should_abort(ctx))
 						ctx->aborted = true;
@@ -814,11 +829,14 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 						nnue_update(ctx->net, &child_acc, acc, &prev, state);
 					}
 					i32 child_a = use_nash ? -SCORE_INF : alpha;
-					i32 child_b = use_nash ? SCORE_INF :
-						      ((use_min_beta && worst < beta && worst > alpha) ? worst : beta);
+					i32 child_b =
+						use_nash ? SCORE_INF :
+							   ((use_min_beta && worst < beta && worst > alpha) ?
+								    worst :
+								    beta);
 					if (use_root_pvs && wi > 0 && child_b > child_a + 1) {
-						score = maximin_ex(state, depth - 1, child_a, child_a + 1, 1, 0,
-								   ctx, &child_acc);
+						score = maximin_ex(state, depth - 1, child_a, child_a + 1, 1,
+								   0, ctx, &child_acc);
 						if (!ctx->aborted && score > child_a && score < child_b)
 							score = maximin_ex(state, depth - 1, child_a, child_b,
 									   1, 0, ctx, &child_acc);
@@ -884,7 +902,7 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 
 static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 max_depth,
 					  const struct nnue_net *net, u64 *out_nodes, i64 node_limit,
-					  u64 deadline_ns, _Atomic bool *stop_flag, u32 flags)
+					  u64 deadline_ns, _Atomic bool *stop_flag, u32 flags, i32 contempt)
 {
 	struct search_result result = {
 		.best_move = SQ_NONE,
@@ -898,6 +916,7 @@ static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 
 		.deadline_ns = 0,
 		.stop_flag = nullptr,
 		.flags = flags,
+		.contempt = contempt,
 		.aborted = false,
 	};
 	struct nnue_accumulator root_acc;
@@ -978,6 +997,7 @@ struct smp_job {
 	i64 node_limit;
 	u64 deadline_ns;
 	u32 flags;
+	i32 contempt;
 	_Atomic bool stop;
 	_Atomic u64 total_nodes;
 	struct search_result results[MAX_SEARCH_THREADS];
@@ -1018,11 +1038,13 @@ static void *smp_worker_main(void *arg)
 		i64 node_limit = g_job.node_limit;
 		u64 deadline_ns = g_job.deadline_ns;
 		u32 flags = g_job.flags;
+		i32 contempt = g_job.contempt;
 		pthread_mutex_unlock(&g_smp_mu);
 
 		u64 nodes = 0;
 		struct search_result res = run_worker_id(tid, &local_state, max_depth, net, &nodes,
-							 node_limit, deadline_ns, &g_job.stop, flags);
+							 node_limit, deadline_ns, &g_job.stop, flags,
+							 contempt);
 		g_job.results[tid] = res;
 		atomic_fetch_add_explicit(&g_job.total_nodes, nodes, memory_order_relaxed);
 
@@ -1115,20 +1137,30 @@ u32 search_get_default_flags(void)
 	return g_default_flags;
 }
 
-struct search_result iterative_deepening_opts(struct gamestate *state, i32 max_depth,
-					      const struct nnue_net *net, u64 *out_nodes, i64 node_limit,
-					      i32 time_limit_ms, u32 flags)
+void search_set_contempt(i32 contempt)
+{
+	g_default_contempt = contempt;
+}
+
+i32 search_get_contempt(void)
+{
+	return g_default_contempt;
+}
+
+struct search_result iterative_deepening_opts_c(struct gamestate *state, i32 max_depth,
+						const struct nnue_net *net, u64 *out_nodes, i64 node_limit,
+						i32 time_limit_ms, u32 flags, i32 contempt)
 {
 	u64 deadline_ns = time_limit_ms > 0 ? search_now_ns() + (u64)time_limit_ms * 1000000ULL : 0;
 
 	if (max_depth < 1)
 		max_depth = 1;
 
-	tt_prepare(net, flags);
+	tt_prepare(net, flags, contempt);
 
 	if (g_num_threads <= 1)
 		return run_worker_id(0, state, max_depth, net, out_nodes, node_limit, deadline_ns, nullptr,
-				     flags);
+				     flags, contempt);
 
 	pthread_mutex_lock(&g_smp_mu);
 	g_job.root_state = state;
@@ -1137,6 +1169,7 @@ struct search_result iterative_deepening_opts(struct gamestate *state, i32 max_d
 	g_job.node_limit = node_limit;
 	g_job.deadline_ns = deadline_ns;
 	g_job.flags = flags;
+	g_job.contempt = contempt;
 	atomic_store_explicit(&g_job.stop, false, memory_order_relaxed);
 	atomic_store_explicit(&g_job.total_nodes, 0ULL, memory_order_relaxed);
 	g_active_workers = g_spawned_workers;
@@ -1147,7 +1180,7 @@ struct search_result iterative_deepening_opts(struct gamestate *state, i32 max_d
 	struct gamestate main_state = *state;
 	u64 main_nodes = 0;
 	struct search_result main_res = run_worker_id(0, &main_state, max_depth, net, &main_nodes, node_limit,
-						      deadline_ns, &g_job.stop, flags);
+						      deadline_ns, &g_job.stop, flags, contempt);
 	g_job.results[0] = main_res;
 	atomic_fetch_add_explicit(&g_job.total_nodes, main_nodes, memory_order_relaxed);
 
@@ -1171,6 +1204,14 @@ struct search_result iterative_deepening_opts(struct gamestate *state, i32 max_d
 	if (out_nodes)
 		*out_nodes = atomic_load_explicit(&g_job.total_nodes, memory_order_relaxed);
 	return best;
+}
+
+struct search_result iterative_deepening_opts(struct gamestate *state, i32 max_depth,
+					      const struct nnue_net *net, u64 *out_nodes, i64 node_limit,
+					      i32 time_limit_ms, u32 flags)
+{
+	return iterative_deepening_opts_c(state, max_depth, net, out_nodes, node_limit, time_limit_ms,
+					  flags, g_default_contempt);
 }
 
 struct search_result iterative_deepening_timed(struct gamestate *state, i32 max_depth,

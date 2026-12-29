@@ -718,10 +718,18 @@ static const char *choose_solo_move(struct gamestate *state)
 	return square_to_move_str(saved.head, best);
 }
 
-static const char *choose_move(struct gamestate *state, bool has_opponent, i32 *out_score)
+static const char *choose_move(struct gamestate *state, bool has_opponent, struct search_result *out_res,
+			       u64 *out_nodes, bool *out_searched)
 {
-	if (out_score)
-		*out_score = 0;
+	if (out_res) {
+		out_res->best_move = SQ_NONE;
+		out_res->score = 0;
+		out_res->depth = 0;
+	}
+	if (out_nodes)
+		*out_nodes = 0;
+	if (out_searched)
+		*out_searched = false;
 	if (!has_opponent)
 		return choose_solo_move(state);
 
@@ -729,12 +737,12 @@ static const char *choose_move(struct gamestate *state, bool has_opponent, i32 *
 	struct search_result result =
 		iterative_deepening_timed(state, g_cfg.depth, g_cfg.net, &nodes, 0, g_cfg.time_ms);
 
-	if (out_score)
-		*out_score = result.score;
-
-	printf("  search: eval=%s depth=%d score=%d nodes=%llu threads=%d\n",
-	       g_cfg.eval_label ? g_cfg.eval_label : (g_cfg.net ? "NNUE" : "HCE"), result.depth, result.score,
-	       (unsigned long long)nodes, search_get_threads());
+	if (out_res)
+		*out_res = result;
+	if (out_nodes)
+		*out_nodes = nodes;
+	if (out_searched)
+		*out_searched = true;
 
 	if (result.best_move == SQ_NONE)
 		return fallback_move(&state->white);
@@ -793,17 +801,33 @@ static void handle_move(int client_fd, char *body)
 
 	turn = request_turn(root);
 
-	if (parse_move_request(root, &state, &has_opponent)) {
-		i32 search_score = 0;
+	bool parsed = parse_move_request(root, &state, &has_opponent);
+	struct search_result search_res = { 0 };
+	u64 search_nodes = 0;
+	bool did_search = false;
+
+	if (parsed) {
+		move = choose_move(&state, has_opponent, &search_res, &search_nodes, &did_search);
+		if (has_opponent)
+			live_record_turn(root, &state, turn, search_res.score);
+	}
+
+	resp = move_response_json(move);
+	send_json_response(client_fd, 200, "OK", resp);
+	cJSON_Delete(resp);
+
+	if (parsed) {
 		printf("turn %d:\n", turn);
 		print_player_pos("you (white)", &state.white);
 		if (has_opponent)
 			print_player_pos("opp (black)", &state.black);
 		print_gamestate(&state);
-
-		move = choose_move(&state, has_opponent, &search_score);
-		if (has_opponent)
-			live_record_turn(root, &state, turn, search_score);
+		if (did_search) {
+			printf("  search: eval=%s depth=%d score=%d nodes=%llu threads=%d\n",
+			       g_cfg.eval_label ? g_cfg.eval_label : (g_cfg.net ? "NNUE" : "HCE"),
+			       search_res.depth, search_res.score, (unsigned long long)search_nodes,
+			       search_get_threads());
+		}
 		printf("  sending move \"%s\" (from ", move);
 		print_sq(state.white.head);
 		printf(")\n");
@@ -811,10 +835,6 @@ static void handle_move(int client_fd, char *body)
 		printf("turn %d: sending move \"%s\" (parse failed)\n", turn, move);
 	}
 	fflush(stdout);
-
-	resp = move_response_json(move);
-	send_json_response(client_fd, 200, "OK", resp);
-	cJSON_Delete(resp);
 	cJSON_Delete(root);
 }
 
@@ -880,6 +900,7 @@ int start_server(const struct server_cfg *cfg)
 	if (g_cfg.threads < 1)
 		g_cfg.threads = 1;
 	search_set_threads(g_cfg.threads);
+	search_set_contempt(g_cfg.contempt);
 
 	int server_fd = socket(AF_INET, SOCK_STREAM, 0);
 	int opt = 1;
@@ -909,8 +930,8 @@ int start_server(const struct server_cfg *cfg)
 	}
 
 	printf("Battlesnake server listening on http://0.0.0.0:%d\n", g_cfg.port);
-	printf("  evaluator: %s (max_depth=%d, time_ms=%d, threads=%d)\n", g_cfg.eval_label, g_cfg.depth,
-	       g_cfg.time_ms, search_get_threads());
+	printf("  evaluator: %s (max_depth=%d, time_ms=%d, threads=%d, contempt=%d)\n", g_cfg.eval_label,
+	       g_cfg.depth, g_cfg.time_ms, search_get_threads(), search_get_contempt());
 	printf("  GET  /       -> snake info\n");
 	printf("  POST /start  -> game start\n");
 	printf("  POST /move   -> choose move\n");

@@ -22,6 +22,8 @@ struct arena_cfg {
 	i32 time_limit_ms;
 	u32 flags_a;
 	u32 flags_b;
+	i32 contempt_a;
+	i32 contempt_b;
 	u64 seed;
 };
 
@@ -62,6 +64,8 @@ static bool parse_args(int argc, char **argv, struct arena_cfg *cfg)
 		.time_limit_ms = 0,
 		.flags_a = SEARCH_DEFAULT_FLAGS,
 		.flags_b = SEARCH_DEFAULT_FLAGS,
+		.contempt_a = 0,
+		.contempt_b = 0,
 		.seed = 1337,
 	};
 
@@ -84,13 +88,17 @@ static bool parse_args(int argc, char **argv, struct arena_cfg *cfg)
 			cfg->flags_a = (u32)strtoul(argv[++i], nullptr, 0);
 		else if (strcmp(argv[i], "--flags-b") == 0 && i + 1 < argc)
 			cfg->flags_b = (u32)strtoul(argv[++i], nullptr, 0);
+		else if (strcmp(argv[i], "--contempt-a") == 0 && i + 1 < argc)
+			cfg->contempt_a = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--contempt-b") == 0 && i + 1 < argc)
+			cfg->contempt_b = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)
 			cfg->seed = strtoull(argv[++i], nullptr, 10);
 		else {
 			fprintf(stderr,
 				"Usage: %s --a <hce|weights.bin> --b <hce|weights.bin>\n"
 				"          [--games N(even)] [--depth D] [--nodes N] [--time-ms T] [--max-turns T]\n"
-				"          [--flags-a MASK] [--flags-b MASK] [--seed S]\n",
+				"          [--flags-a MASK] [--flags-b MASK] [--contempt-a C] [--contempt-b C] [--seed S]\n",
 				argv[0]);
 			return false;
 		}
@@ -126,9 +134,9 @@ int main(int argc, char **argv)
 	}
 
 	i32 pairs = cfg.games / 2;
-	printf("arena: A=%s vs B=%s games=%d (%d mirrored pairs) depth=%d nodes=%lld time_ms=%d\n",
+	printf("arena: A=%s vs B=%s games=%d (%d mirrored pairs) depth=%d nodes=%lld time_ms=%d contempt=(%d,%d)\n",
 	       cfg.path_a, cfg.path_b, cfg.games, pairs, cfg.depth, (long long)cfg.node_limit,
-	       cfg.time_limit_ms);
+	       cfg.time_limit_ms, cfg.contempt_a, cfg.contempt_b);
 
 	for (i32 p = 0; p < pairs; p++) {
 		for (int leg = 0; leg < 2; leg++) {
@@ -138,6 +146,8 @@ int main(int argc, char **argv)
 			const struct nnue_net *b_net = leg == 0 ? net_b : net_a;
 			u32 w_flags = leg == 0 ? cfg.flags_a : cfg.flags_b;
 			u32 b_flags = leg == 0 ? cfg.flags_b : cfg.flags_a;
+			i32 w_contempt = leg == 0 ? cfg.contempt_a : cfg.contempt_b;
+			i32 b_contempt = leg == 0 ? cfg.contempt_b : cfg.contempt_a;
 			struct gamestate gs;
 			struct undo_turn u;
 			i32 turn = 0;
@@ -153,15 +163,17 @@ int main(int argc, char **argv)
 				u64 nw = 0, nb = 0;
 				double t0 = now_sec();
 				struct gamestate wview = gs;
-				struct search_result wres = iterative_deepening_opts(&wview, cfg.depth, w_net, &nw,
-										     cfg.node_limit, cfg.time_limit_ms, w_flags);
+				struct search_result wres = iterative_deepening_opts_c(&wview, cfg.depth, w_net, &nw,
+										       cfg.node_limit, cfg.time_limit_ms,
+										       w_flags, w_contempt);
 				enum square wm = wres.best_move != SQ_NONE ? wres.best_move : sim_random_legal_move(&gs, 0, &open_rng);
 				double t1 = now_sec();
 				struct gamestate bview = gs;
 				bview.white = gs.black;
 				bview.black = gs.white;
-				struct search_result bres = iterative_deepening_opts(&bview, cfg.depth, b_net, &nb,
-										     cfg.node_limit, cfg.time_limit_ms, b_flags);
+				struct search_result bres = iterative_deepening_opts_c(&bview, cfg.depth, b_net, &nb,
+										       cfg.node_limit, cfg.time_limit_ms,
+										       b_flags, b_contempt);
 				enum square bm = bres.best_move != SQ_NONE ? bres.best_move : sim_random_legal_move(&gs, 1, &open_rng);
 				double t2 = now_sec();
 

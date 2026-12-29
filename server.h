@@ -21,6 +21,7 @@ struct server_cfg {
 	i32 depth;
 	i32 time_ms;
 	i32 threads;
+	i32 contempt;
 	const struct nnue_net *net;
 	const char *eval_label;
 	const char *log_dir;
