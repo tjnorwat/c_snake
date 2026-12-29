@@ -33,16 +33,69 @@ def http_get_json(url: str, token: str) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
+def safe_eval_filename(name: str, sha: str) -> str:
+    base = Path(name or "").name
+    clean = "".join(c if (c.isalnum() or c in "._-") else "_" for c in base)
+    if not clean or clean in (".", "..") or not clean.endswith(".bin"):
+        return f"eval_{sha[:12]}.bin"
+    return clean
+
+
+def resolve_eval_path(base: str, args: argparse.Namespace, job: dict) -> Path:
+    want_sha = str(job["eval_sha256"])
+    if args.nnue is not None and args.nnue.is_file():
+        local_sha = sha256_file(args.nnue)
+        if local_sha == want_sha:
+            return args.nnue
+        if args.no_auto_update:
+            raise SystemExit(
+                f"local --nnue SHA256 {local_sha[:12]}... != collector {want_sha[:12]}... "
+                f"(expected {job['eval_name']})"
+            )
+
+    eval_dir = args.nnue.parent if args.nnue is not None else args.eval_dir
+    target = eval_dir / safe_eval_filename(str(job.get("eval_name", "")), want_sha)
+    if target.is_file() and sha256_file(target) == want_sha:
+        return target
+
+    if args.no_auto_update:
+        raise SystemExit(f"missing local eval matching collector SHA256 {want_sha[:12]}... ({target})")
+
+    req = urllib.request.Request(f"{base}/eval", headers={"X-Contributor-Token": args.token})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            eval_data = r.read()
+            hdr_sha = r.headers.get("X-Eval-Sha256", "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise SystemExit(
+                "collector does not expose /eval (404); update collector_server.py or pass matching --nnue"
+            )
+        raise SystemExit(f"eval download failed ({exc.code}): {exc.read().decode('utf-8', errors='replace')}")
+
+    got_sha = hashlib.sha256(eval_data).hexdigest()
+    if got_sha != want_sha or (hdr_sha and hdr_sha != want_sha):
+        raise RuntimeError(
+            f"downloaded eval SHA256 mismatch: got {got_sha[:12]}..., expected {want_sha[:12]}..."
+        )
+
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    tmp = eval_dir / f".{target.name}.{os.getpid()}.tmp"
+    tmp.write_bytes(eval_data)
+    tmp.replace(target)
+    print(
+        f"downloaded eval: {target} ({len(eval_data) / (1024 * 1024):.2f} MiB, sha={got_sha[:12]}...)",
+        flush=True,
+    )
+    return target
+
+
 def run_one_job(args: argparse.Namespace) -> None:
     base = args.server.rstrip("/")
     job = http_get_json(f"{base}/job", args.token)
 
-    local_sha = sha256_file(args.nnue)
-    if local_sha != job["eval_sha256"]:
-        raise SystemExit(
-            f"local --nnue SHA256 {local_sha[:12]}... != collector {job['eval_sha256'][:12]}... "
-            f"(expected {job['eval_name']})"
-        )
+    nnue_path = resolve_eval_path(base, args, job)
+    local_sha = str(job["eval_sha256"])
 
     with tempfile.TemporaryDirectory(prefix="bs_contrib_") as td:
         td_path = Path(td)
@@ -99,7 +152,7 @@ def run_one_job(args: argparse.Namespace) -> None:
             "--seed",
             str(job["seed"]),
             "--nnue",
-            str(args.nnue),
+            str(nnue_path.resolve()),
             "--out",
             str(out_bin),
         ]
@@ -144,7 +197,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Battlesnake distributed self-play contributor worker.")
     ap.add_argument("--server", required=True, help="Collector base URL (e.g. http://127.0.0.1:8780)")
     ap.add_argument("--token", default=os.environ.get("BS_CONTRIBUTOR_TOKEN", ""), help="Contributor token")
-    ap.add_argument("--nnue", type=Path, required=True, help="Local copy of the active NNUE weights")
+    ap.add_argument("--nnue", type=Path, default=None, help="Optional local NNUE weights (auto-downloads from /eval if omitted or outdated)")
+    ap.add_argument("--eval-dir", type=Path, default=Path("data"), help="Directory for auto-downloaded NNUE weights")
+    ap.add_argument("--no-auto-update", action="store_true", help="Fail instead of downloading updated weights from /eval")
     ap.add_argument("--bin", type=Path, default=Path("./selfplay"))
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--games", type=int, default=0, help="Override job game count (0=use server spec)")

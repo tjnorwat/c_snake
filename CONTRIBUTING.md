@@ -56,20 +56,11 @@ make selfplay ARCH=x86-64
 
 You do **not** need to run `make server`, `make test`, or install `cjson` to contribute.
 
-### 3. Get the Active NNUE Weights File
+### 3. Get the Active NNUE Weights File (Automatic)
 
-Model weights are stored outside git (`data/` is gitignored). Ask the host for the active `.bin` file (or download it from a GitHub Release) and place it in `data/`.
+The contributor worker automatically downloads the active `.bin` weights from the collector's `/eval` endpoint (cached in `data/` and SHA-256 verified), and seamlessly fetches new weights whenever the host advances to a new generation.
 
-For the current `SNN6-384` model (`data/nnue_v6_384_g10_l55.bin`, 1.3 MB):
-
-```bash
-mkdir -p data
-# Copy from host (example over LAN via scp):
-scp <HOST_USER>@<HOST_IP>:/path/to/snake/data/nnue_v6_384_g10_l55.bin data/
-
-# Verify SHA-256 matches the collector's active eval:
-sha256sum data/nnue_v6_384_g10_l55.bin
-```
+If you prefer to download manually (or pass `--no-auto-update`), grab the active `.bin` from the GitHub Release (`https://github.com/tjnorwat/c_snake/releases/tag/nnue-g10`) into `data/` and verify its SHA-256 against `curl http://<HOST_IP>:8780/status`.
 
 ### 4. Check Collector Connectivity
 
@@ -85,15 +76,14 @@ Test your build and connection without uploading anything:
 
 ```bash
 python3 train/contributor_worker.py \
-  --server http://<HOST_IP>:8780 \
+  --server https://<HOST>/collector \
   --token <YOUR_TOKEN> \
-  --nnue data/nnue_v6_384_g10_l55.bin \
   --workers 4 \
   --games 20 \
   --dry-run
 ```
 
-> Note: `--dry-run` still requests a job spec from `/job` to confirm your token and `eval_sha256`, which advances the collector's seed counter harmlessly.
+> Note: `--dry-run` still requests a job spec from `/job` to confirm your token and download/verify the active eval, which advances the collector's seed counter harmlessly.
 
 ### 6. Start Contributing
 
@@ -102,8 +92,7 @@ Run one job and upload the compressed `TRV2` shard:
 ```bash
 export BS_CONTRIBUTOR_TOKEN="<YOUR_TOKEN>"
 python3 train/contributor_worker.py \
-  --server http://<HOST_IP>:8780 \
-  --nnue data/nnue_v6_384_g10_l55.bin \
+  --server https://<HOST>/collector \
   --workers 4 \
   --jobs 1
 ```
@@ -112,10 +101,11 @@ Key flags:
 - `--workers N`: parallel `./selfplay` processes (defaults to half your CPU threads).
 - `--games N`: override the server's default job size (`0` uses the server spec).
 - `--jobs 0`: loop continuously until stopped with `Ctrl+C`.
+- `--nnue PATH` / `--eval-dir DIR` / `--no-auto-update`: optional overrides for local weights caching.
 
 ## How a Job Flows
 
-1. Worker calls `GET /job` with `X-Contributor-Token` and checks local `--nnue` SHA-256 against `eval_sha256`.
+1. Worker calls `GET /job` with `X-Contributor-Token` and checks its local weights against `eval_sha256` (auto-downloading `GET /eval` and verifying SHA-256 if missing or outdated).
 2. If the collector is serving an endgame seed pack, the worker downloads `GET /seed-pack` automatically and verifies its SHA-256.
 3. Worker runs `train/run_selfplay.py` → `./selfplay`, compresses the resulting `TRV2` shard with gzip, and uploads it to `POST /upload`.
 4. Collector saves the shard under `collector_data/quarantine/<name>/` (never directly into training).

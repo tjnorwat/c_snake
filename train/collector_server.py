@@ -59,7 +59,10 @@ class CollectorState:
         self.lock = threading.Lock()
         self.data_dir: Path = args.data_dir
         self.eval_path: Path = args.nnue
-        self.eval_sha256 = sha256_file(args.nnue)
+        if not self.eval_path.is_file():
+            raise SystemExit(f"--nnue file not found: {self.eval_path}")
+        self.eval_bytes: bytes = self.eval_path.read_bytes()
+        self.eval_sha256 = hashlib.sha256(self.eval_bytes).hexdigest()
         self.seed_pack: Path | None = args.seed_pack if (args.seed_pack and args.seed_pack.is_file()) else None
         if args.seed_pack is not None and self.seed_pack is None:
             raise SystemExit(f"--seed-pack file not found: {args.seed_pack}")
@@ -235,6 +238,20 @@ def make_handler(state: CollectorState):
                     self._send_json(403, {"error": "invalid contributor token"})
                     return
                 self._send_json(200, state.job_spec(assign=True))
+                return
+            if self.path == "/eval":
+                token = self.headers.get("X-Contributor-Token", "")
+                if state.resolve_contributor(token) is None:
+                    self._send_json(403, {"error": "invalid contributor token"})
+                    return
+                data = state.eval_bytes
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("X-Eval-Sha256", state.eval_sha256)
+                self.send_header("X-Eval-Name", state.eval_path.name)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
             if self.path == "/seed-pack":
                 token = self.headers.get("X-Contributor-Token", "")
