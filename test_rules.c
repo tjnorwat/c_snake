@@ -1,6 +1,8 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "nnue.h"
 #include "server.c"
 
 static int g_tests_run = 0;
@@ -683,6 +685,1794 @@ static void test_hash_matches_tail_vacating(void)
 	      " vacating tail must differ from non-vacating tail");
 }
 
+static void fill_dummy_nnue(struct nnue_net *net)
+{
+	u64 rng = 0x123456789abcdef0ULL;
+
+	net->arch = NNUE_ARCH_V1;
+	for (i32 f = 0; f < NNUE_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v1.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 255) - 127);
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v1.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+		struct nnue_layer_stack *s = &net->v1.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_L1_SIZE; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_L2_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+}
+
+static void fill_dummy_nnue_v2(struct nnue_net *net)
+{
+	u64 rng = 0xfedcba9876543210ULL;
+
+	net->arch = NNUE_ARCH_V2;
+	for (i32 f = 0; f < NNUE_V2_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v2.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 165) - 82);
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v2.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+		struct nnue_v2_layer_stack *s = &net->v2.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V2_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_L1_SIZE; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_L2_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+}
+
+static void test_nnue_features_bounds_and_symmetry(void)
+{
+	struct gamestate gs, swapped;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11, SQ_H11 };
+	i32 fw[NNUE_MAX_ACTIVE], fb[NNUE_MAX_ACTIVE];
+	i32 sw[NNUE_MAX_ACTIVE], sb[NNUE_MAX_ACTIVE];
+	bool seen[NNUE_NUM_FEATURES] = { 0 };
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 95, 1);
+	make_snake(&gs.black, b_segs, 4, 80, 0);
+	bb_set_sq(&gs.food, SQ_F6);
+
+	size_t nw = nnue_extract_features(&gs, 0, fw);
+	size_t nb = nnue_extract_features(&gs, 1, fb);
+	CHECK(nw == nb && nw > 0 && nw <= NNUE_MAX_ACTIVE, " nw=%zu nb=%zu", nw, nb);
+
+	for (size_t i = 0; i < nw; i++) {
+		CHECK(fw[i] >= 0 && fw[i] < NNUE_NUM_FEATURES, " feat=%d", fw[i]);
+		CHECK(!seen[fw[i]], " duplicate feat=%d", fw[i]);
+		seen[fw[i]] = true;
+	}
+
+	swapped = gs;
+	swapped.white = gs.black;
+	swapped.black = gs.white;
+	size_t nsw = nnue_extract_features(&swapped, 0, sw);
+	size_t nsb = nnue_extract_features(&swapped, 1, sb);
+	CHECK(nsw == nb && nsb == nw);
+	CHECK(memcmp(sw, fb, nb * sizeof(i32)) == 0, " white(swapped) must match black(orig)");
+	CHECK(memcmp(sb, fw, nw * sizeof(i32)) == 0, " black(swapped) must match white(orig)");
+}
+
+static void test_nnue_incremental_matches_refresh(void)
+{
+	struct nnue_net *net = malloc(sizeof(*net));
+	struct nnue_accumulator acc, inc, ref;
+	struct gamestate gs, prev;
+	struct undo_turn u;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	const struct joint_move moves[] = {
+		{ .white = SQ_B3, .black = SQ_J9 }, /* normal move */
+		{ .white = SQ_B4, .black = SQ_J8 }, /* white eats, len_cmp flips to '>' */
+		{ .white = SQ_B5, .black = SQ_J7 }, /* black eats, len_cmp flips back to '='; white grows */
+		{ .white = SQ_B6, .black = SQ_J6 }, /* black grows */
+	};
+
+	CHECK(net != NULL);
+	fill_dummy_nnue(net);
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 99, 0);
+	make_snake(&gs.black, b_segs, 3, 99, 0);
+	bb_set_sq(&gs.food, SQ_B4);
+	bb_set_sq(&gs.food, SQ_J8);
+
+	nnue_refresh(net, &acc, &gs);
+
+	for (size_t i = 0; i < sizeof(moves) / sizeof(moves[0]); i++) {
+		prev = gs;
+		do_turn(&gs, moves[i], &u);
+		nnue_update(net, &inc, &acc, &prev, &gs);
+		nnue_refresh(net, &ref, &gs);
+		CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0, " mismatch at ply %zu", i + 1);
+		CHECK(nnue_eval_from_acc(net, &inc, &gs) == nnue_eval(net, &gs), " eval mismatch at ply %zu", i + 1);
+		acc = inc;
+	}
+
+	/* In-place update (dst == src) must also match refresh. */
+	prev = gs;
+	do_turn(&gs, (struct joint_move){ .white = SQ_C6, .black = SQ_I6 }, &u);
+	nnue_update(net, &acc, &acc, &prev, &gs);
+	nnue_refresh(net, &ref, &gs);
+	CHECK(memcmp(acc.v, ref.v, sizeof(acc.v)) == 0, " in-place mismatch");
+
+	free(net);
+}
+
+static void test_nnue_bucket_bounds(void)
+{
+	struct gamestate gs;
+
+	init_gamestate(&gs);
+	gs.white.length = 3;
+	gs.black.length = 3;
+	CHECK(nnue_bucket(&gs) == 0);
+
+	gs.white.length = 6;
+	gs.black.length = 6;
+	CHECK(nnue_bucket(&gs) == 1);
+
+	gs.white.length = 60;
+	gs.black.length = 60;
+	CHECK(nnue_bucket(&gs) == NNUE_NUM_BUCKETS - 1);
+}
+
+static void test_nnue_load_roundtrip_and_reject_bad(void)
+{
+	const char *path = "/tmp/test_snake_nnue.bin";
+	struct nnue_net *src = malloc(sizeof(*src));
+	struct nnue_net *dst = calloc(1, sizeof(*dst));
+	struct nnue_header h = {
+		.magic = NNUE_MAGIC,
+		.version = NNUE_VERSION,
+		.num_features = (u32)NNUE_NUM_FEATURES,
+		.ft_size = (u32)NNUE_FT_SIZE,
+		.l1_size = (u32)NNUE_L1_SIZE,
+		.l2_size = (u32)NNUE_L2_SIZE,
+		.num_buckets = (u32)NNUE_NUM_BUCKETS,
+		.qa = (u32)NNUE_QA,
+		.qb = (u32)NNUE_QB,
+		.eval_scale = (u32)NNUE_EVAL_SCALE,
+	};
+	struct gamestate gs;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	FILE *fp;
+
+	CHECK(src != NULL && dst != NULL);
+	fill_dummy_nnue(src);
+
+	fp = fopen(path, "wb");
+	CHECK(fp != NULL);
+	CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+	CHECK(fwrite(src->v1.ft_weight, sizeof(src->v1.ft_weight), 1, fp) == 1);
+	CHECK(fwrite(src->v1.ft_bias, sizeof(src->v1.ft_bias), 1, fp) == 1);
+	CHECK(fwrite(src->v1.stacks, sizeof(src->v1.stacks), 1, fp) == 1);
+	fclose(fp);
+
+	CHECK(nnue_load(dst, path), " valid SNN1 file must load");
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 90, 0);
+	make_snake(&gs.black, b_segs, 3, 90, 0);
+	bb_set_sq(&gs.food, SQ_F6);
+	CHECK(nnue_eval(src, &gs) == nnue_eval(dst, &gs), " loaded eval mismatch");
+
+	/* Trailing byte must be rejected. */
+	fp = fopen(path, "ab");
+	fputc(0x55, fp);
+	fclose(fp);
+	CHECK(!nnue_load(dst, path), " trailing byte must fail");
+
+	/* Bad magic must be rejected. */
+	h.magic = 0xDEADBEEFu;
+	fp = fopen(path, "wb");
+	fwrite(&h, sizeof(h), 1, fp);
+	fclose(fp);
+	CHECK(!nnue_load(dst, path), " bad magic must fail");
+
+	remove(path);
+	free(src);
+	free(dst);
+}
+
+static i32 ref_nnue_search(struct gamestate *gs, const struct nnue_net *net, i32 depth, i32 ply,
+			   enum square *out_move);
+
+static void test_nnue_v2_features_search_and_load(void)
+{
+	const char *path = "/tmp/test_snake_nnue_v2.bin";
+	struct nnue_net *net = malloc(sizeof(*net));
+	struct nnue_net *dst = calloc(1, sizeof(*dst));
+	struct nnue_header h = {
+		.magic = NNUE_V2_MAGIC,
+		.version = NNUE_V2_VERSION,
+		.num_features = (u32)NNUE_V2_NUM_FEATURES,
+		.ft_size = (u32)NNUE_FT_SIZE,
+		.l1_size = (u32)NNUE_L1_SIZE,
+		.l2_size = (u32)NNUE_L2_SIZE,
+		.num_buckets = (u32)NNUE_NUM_BUCKETS,
+		.qa = (u32)NNUE_QA,
+		.qb = (u32)NNUE_QB,
+		.eval_scale = (u32)NNUE_EVAL_SCALE,
+	};
+	struct gamestate gs, prev;
+	struct nnue_accumulator acc, inc, ref;
+	struct undo_turn u;
+	i32 local[NNUE_V2_MAX_LOCAL_ACTIVE];
+	bool seen[NNUE_V2_NUM_FEATURES] = { 0 };
+	const enum square w_segs[] = { SQ_A1, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_D3, SQ_E3, SQ_F3 };
+
+	CHECK(net != NULL && dst != NULL);
+	fill_dummy_nnue_v2(net);
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 95, 0);
+	make_snake(&gs.black, b_segs, 3, 90, 0);
+	bb_set_sq(&gs.food, SQ_B2);
+
+	size_t n_loc = nnue_extract_v2_local_features(&gs, 0, local);
+	CHECK(n_loc > 0 && n_loc <= NNUE_V2_MAX_LOCAL_ACTIVE);
+	for (size_t i = 0; i < n_loc; i++) {
+		CHECK(local[i] >= NNUE_NUM_FEATURES && local[i] < NNUE_V2_NUM_FEATURES, " local=%d", local[i]);
+		CHECK(!seen[local[i]], " dup local=%d", local[i]);
+		seen[local[i]] = true;
+	}
+
+	/* Incremental global acc + leaf local eval matches full refresh and brute-force search. */
+	nnue_refresh(net, &acc, &gs);
+	prev = gs;
+	do_turn(&gs, (struct joint_move){ .white = SQ_A2, .black = SQ_D4 }, &u);
+	nnue_update(net, &inc, &acc, &prev, &gs);
+	nnue_refresh(net, &ref, &gs);
+	CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0);
+	CHECK(nnue_eval_from_acc(net, &inc, &gs) == nnue_eval(net, &gs));
+
+	enum square ref_move = SQ_NONE;
+	u64 nodes = 0;
+	i32 ref_score = ref_nnue_search(&gs, net, 3, 0, &ref_move);
+	struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+	/* Verify exact minimax score and that chosen best_move achieves it (ties may break differently). */
+	struct move_list bm_chk;
+	gen_legal_moves(&gs, &gs.black, &gs.white, &bm_chk);
+	i32 chosen_worst = SCORE_INF;
+	for (u8 bi = 0; bi < bm_chk.count; bi++) {
+		struct undo_turn ut;
+		do_turn(&gs, (struct joint_move){ .white = res.best_move, .black = bm_chk.sq[bi] }, &ut);
+		i32 s = ref_nnue_search(&gs, net, 2, 1, nullptr);
+		undo_turn(&gs, &ut);
+		if (s < chosen_worst)
+			chosen_worst = s;
+	}
+	CHECK(res.depth == 3 && res.score == ref_score && chosen_worst == ref_score,
+	      " depth=%d score=%d (ref=%d) chosen_worst=%d move=%d (ref=%d)",
+	      res.depth, res.score, ref_score, chosen_worst, res.best_move, ref_move);
+
+	/* Verify Lazy SMP (4 threads) matches exact minimax score under ASan + UBSan. */
+	u64 mt_nodes = 0;
+	search_set_threads(4);
+	struct search_result res_mt = iterative_deepening_ex(&gs, 3, net, &mt_nodes, 0);
+	search_set_threads(1);
+	i32 mt_worst = SCORE_INF;
+	for (u8 bi = 0; bi < bm_chk.count; bi++) {
+		struct undo_turn ut;
+		do_turn(&gs, (struct joint_move){ .white = res_mt.best_move, .black = bm_chk.sq[bi] }, &ut);
+		i32 s = ref_nnue_search(&gs, net, 2, 1, nullptr);
+		undo_turn(&gs, &ut);
+		if (s < mt_worst)
+			mt_worst = s;
+	}
+	CHECK(res_mt.depth == 3 && res_mt.score == ref_score && mt_worst == ref_score && mt_nodes > 0,
+	      " mt depth=%d score=%d (ref=%d) worst=%d nodes=%llu",
+	      res_mt.depth, res_mt.score, ref_score, mt_worst, (unsigned long long)mt_nodes);
+
+	/* SNN2 round-trip load. */
+	FILE *fp = fopen(path, "wb");
+	CHECK(fp != NULL);
+	CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+	CHECK(fwrite(net->v2.ft_weight, sizeof(net->v2.ft_weight), 1, fp) == 1);
+	CHECK(fwrite(net->v2.ft_bias, sizeof(net->v2.ft_bias), 1, fp) == 1);
+	CHECK(fwrite(net->v2.stacks, sizeof(net->v2.stacks), 1, fp) == 1);
+	fclose(fp);
+	CHECK(nnue_load(dst, path) && dst->arch == NNUE_ARCH_V2);
+	CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+	remove(path);
+	free(net);
+	free(dst);
+}
+
+static void fill_dummy_nnue_v3(struct nnue_net *net)
+{
+	u64 rng = 0x0badc0de12345678ULL;
+
+	net->arch = NNUE_ARCH_V3;
+	for (i32 f = 0; f < NNUE_V3_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v3.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 141) - 70);
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v3.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+		struct nnue_v2_layer_stack *s = &net->v3.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V2_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_L1_SIZE; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_L2_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+}
+
+static void test_nnue_v3_features_search_and_load(void)
+{
+	const char *path = "/tmp/test_snake_nnue_v3.bin";
+	struct nnue_net *net = malloc(sizeof(*net));
+	struct nnue_net *dst = calloc(1, sizeof(*dst));
+	struct nnue_header h = {
+		.magic = NNUE_V3_MAGIC,
+		.version = NNUE_V3_VERSION,
+		.num_features = (u32)NNUE_V3_NUM_FEATURES,
+		.ft_size = (u32)NNUE_FT_SIZE,
+		.l1_size = (u32)NNUE_L1_SIZE,
+		.l2_size = (u32)NNUE_L2_SIZE,
+		.num_buckets = (u32)NNUE_NUM_BUCKETS,
+		.qa = (u32)NNUE_QA,
+		.qb = (u32)NNUE_QB,
+		.eval_scale = (u32)NNUE_EVAL_SCALE,
+	};
+	struct gamestate gs, prev;
+	struct nnue_accumulator acc, inc, ref;
+	struct undo_turn u;
+	i32 glob[NNUE_MAX_ACTIVE];
+	i32 local[NNUE_V3_MAX_LOCAL_ACTIVE];
+	bool seen[NNUE_V3_NUM_FEATURES] = { 0 };
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+
+	CHECK(net != NULL && dst != NULL);
+	fill_dummy_nnue_v3(net);
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 55, 0);
+	make_snake(&gs.black, b_segs, 3, 12, 0);
+	gs.white.length = 52; /* exercise high-length thermometer bins */
+	bb_set_sq(&gs.food, SQ_B3);
+	bb_set_sq(&gs.food, SQ_F6);
+
+	size_t n_g = nnue_extract_v3_global_features(&gs, 0, glob);
+	size_t n_l = nnue_extract_v3_local_features(&gs, 0, local);
+	CHECK(n_g > 0 && n_g <= NNUE_MAX_ACTIVE);
+	CHECK(n_l > 0 && n_l <= NNUE_V3_MAX_LOCAL_ACTIVE);
+	for (size_t i = 0; i < n_g; i++) {
+		CHECK(glob[i] >= 0 && glob[i] < NNUE_V3_GLOBAL_FEATURES, " g=%d", glob[i]);
+		CHECK(!seen[glob[i]], " dup g=%d", glob[i]);
+		seen[glob[i]] = true;
+	}
+	for (size_t i = 0; i < n_l; i++) {
+		CHECK(local[i] >= NNUE_V3_GLOBAL_FEATURES && local[i] < NNUE_V3_NUM_FEATURES, " l=%d", local[i]);
+		CHECK(!seen[local[i]], " dup l=%d", local[i]);
+		seen[local[i]] = true;
+	}
+
+	/* Incremental global update + leaf local/topo eval matches full refresh and brute-force search. */
+	nnue_refresh(net, &acc, &gs);
+	prev = gs;
+	do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+	nnue_update(net, &inc, &acc, &prev, &gs);
+	nnue_refresh(net, &ref, &gs);
+	CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0);
+	CHECK(nnue_eval_from_acc(net, &inc, &gs) == nnue_eval(net, &gs));
+
+	enum square ref_move = SQ_NONE;
+	u64 nodes = 0;
+	i32 ref_score = ref_nnue_search(&gs, net, 3, 0, &ref_move);
+	struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+	/* Verify exact minimax score and that chosen best_move achieves it (ties may break differently). */
+	struct move_list bm_chk;
+	gen_legal_moves(&gs, &gs.black, &gs.white, &bm_chk);
+	i32 chosen_worst = SCORE_INF;
+	for (u8 bi = 0; bi < bm_chk.count; bi++) {
+		struct undo_turn ut;
+		do_turn(&gs, (struct joint_move){ .white = res.best_move, .black = bm_chk.sq[bi] }, &ut);
+		i32 s = ref_nnue_search(&gs, net, 2, 1, nullptr);
+		undo_turn(&gs, &ut);
+		if (s < chosen_worst)
+			chosen_worst = s;
+	}
+	CHECK(res.depth == 3 && res.score == ref_score && chosen_worst == ref_score,
+	      " depth=%d score=%d (ref=%d) chosen_worst=%d move=%d (ref=%d)",
+	      res.depth, res.score, ref_score, chosen_worst, res.best_move, ref_move);
+
+	/* Verify Lazy SMP (4 threads) matches exact minimax score under ASan + UBSan. */
+	u64 mt_nodes = 0;
+	search_set_threads(4);
+	struct search_result res_mt = iterative_deepening_ex(&gs, 3, net, &mt_nodes, 0);
+	search_set_threads(1);
+	i32 mt_worst = SCORE_INF;
+	for (u8 bi = 0; bi < bm_chk.count; bi++) {
+		struct undo_turn ut;
+		do_turn(&gs, (struct joint_move){ .white = res_mt.best_move, .black = bm_chk.sq[bi] }, &ut);
+		i32 s = ref_nnue_search(&gs, net, 2, 1, nullptr);
+		undo_turn(&gs, &ut);
+		if (s < mt_worst)
+			mt_worst = s;
+	}
+	CHECK(res_mt.depth == 3 && res_mt.score == ref_score && mt_worst == ref_score && mt_nodes > 0,
+	      " mt depth=%d score=%d (ref=%d) worst=%d nodes=%llu",
+	      res_mt.depth, res_mt.score, ref_score, mt_worst, (unsigned long long)mt_nodes);
+
+	/* Test SNN3 round-trip load and separated-pocket detection. */
+	FILE *fp = fopen(path, "wb");
+	CHECK(fp != NULL);
+	CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+	CHECK(fwrite(net->v3.ft_weight, sizeof(net->v3.ft_weight), 1, fp) == 1);
+	CHECK(fwrite(net->v3.ft_bias, sizeof(net->v3.ft_bias), 1, fp) == 1);
+	CHECK(fwrite(net->v3.stacks, sizeof(net->v3.stacks), 1, fp) == 1);
+	fclose(fp);
+	CHECK(nnue_load(dst, path) && dst->arch == NNUE_ARCH_V3);
+	CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+	/* Vertical wall across file F splits board -> separated feature must fire. */
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 80, 0);
+	make_snake(&gs.black, b_segs, 3, 80, 0);
+	for (enum rank r = RANK_1; r < RANK_NB; r++)
+		bb_set_sq(&gs.white.body, make_sq(r, FILE_F));
+	n_l = nnue_extract_v3_local_features(&gs, 0, local);
+	bool found_sep = false;
+	for (size_t i = 0; i < n_l; i++) {
+		if (local[i] == NNUE_V3_SEPARATED)
+			found_sep = true;
+	}
+	CHECK(found_sep, " expected separated bit across vertical wall");
+
+	/* Pinch-point head: Black's head at F6 seals a vertical wall on file F, touching
+	 * both left (52) and right (53) components while White (B2) only reaches left (52). */
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 80, 0);
+	const enum square b_pinch[] = { SQ_F6, SQ_F5, SQ_F4 };
+	make_snake(&gs.black, b_pinch, 3, 80, 0);
+	for (enum rank r = RANK_1; r < RANK_NB; r++) {
+		if (r != RANK_6)
+			bb_set_sq(&gs.white.body, make_sq(r, FILE_F));
+	}
+	i32 lw[NNUE_V3_MAX_LOCAL_ACTIVE], lb[NNUE_V3_MAX_LOCAL_ACTIVE];
+	size_t n_lw = nnue_extract_v3_local_features(&gs, 0, lw);
+	size_t n_lb = nnue_extract_v3_local_features(&gs, 1, lb);
+	bool w_us_62 = false, w_them_92 = false, b_us_92 = false, b_them_62 = false, pinch_sep = false;
+	for (size_t i = 0; i < n_lw; i++) {
+		if (lw[i] == NNUE_V3_US_REACH + 12)
+			w_us_62 = true;
+		if (lw[i] == NNUE_V3_THEM_REACH + 14)
+			w_them_92 = true;
+		if (lw[i] == NNUE_V3_SEPARATED)
+			pinch_sep = true;
+	}
+	for (size_t i = 0; i < n_lb; i++) {
+		if (lb[i] == NNUE_V3_US_REACH + 14)
+			b_us_92 = true;
+		if (lb[i] == NNUE_V3_THEM_REACH + 12)
+			b_them_62 = true;
+	}
+	CHECK(!pinch_sep && !w_us_62 && w_them_92 && b_us_92 && !b_them_62,
+	      " pinch-point reachability mismatch (sep=%d w62=%d wt92=%d b92=%d bt62=%d)",
+	      pinch_sep, w_us_62, w_them_92, b_us_92, b_them_62);
+
+	remove(path);
+	free(net);
+	free(dst);
+}
+
+static void fill_dummy_nnue_v4(struct nnue_net *net)
+{
+	u64 rng = 0x9e3779b97f4a7c15ULL;
+
+	net->arch = NNUE_ARCH_V4;
+	for (i32 f = 0; f < NNUE_V4_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v4.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 133) - 66);
+		}
+		for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v4.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v4.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+		struct nnue_v4_layer_stack *s = &net->v4.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+}
+
+static void test_nnue_v4_features_search_and_load(void)
+{
+	struct nnue_net *net = malloc(sizeof(*net));
+	struct nnue_net *dst = malloc(sizeof(*dst));
+	struct nnue_accumulator acc, inc, ref;
+	struct gamestate gs, prev;
+	struct undo_turn u;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	i32 local[NNUE_V4_MAX_LOCAL_ACTIVE];
+	bool seen[NNUE_V4_NUM_FEATURES] = { 0 };
+	const char *path = "/tmp/test_snn4.bin";
+	struct nnue_header h = {
+		.magic = NNUE_V4_MAGIC,
+		.version = NNUE_V4_VERSION,
+		.num_features = NNUE_V4_NUM_FEATURES,
+		.ft_size = NNUE_V4_FT_SIZE,
+		.l1_size = NNUE_L1_SIZE,
+		.l2_size = NNUE_L2_SIZE,
+		.num_buckets = NNUE_NUM_BUCKETS,
+		.qa = NNUE_QA,
+		.qb = NNUE_QB,
+		.eval_scale = NNUE_EVAL_SCALE,
+	};
+
+	CHECK(net != NULL && dst != NULL);
+	fill_dummy_nnue_v4(net);
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 95, 0);
+	make_snake(&gs.black, b_segs, 3, 95, 0);
+	bb_set_sq(&gs.food, SQ_B4);
+	bb_set_sq(&gs.food, SQ_F6);
+
+	size_t n_l = nnue_extract_v4_local_features(&gs, 0, local);
+	CHECK(n_l > 0 && n_l <= NNUE_V4_MAX_LOCAL_ACTIVE);
+	for (size_t i = 0; i < n_l; i++) {
+		CHECK(local[i] >= NNUE_V3_GLOBAL_FEATURES && local[i] < NNUE_V4_NUM_FEATURES, " l=%d", local[i]);
+		CHECK(!seen[local[i]], " dup l=%d", local[i]);
+		seen[local[i]] = true;
+	}
+
+	nnue_refresh(net, &acc, &gs);
+	prev = gs;
+	do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+	nnue_update(net, &inc, &acc, &prev, &gs);
+	nnue_refresh(net, &ref, &gs);
+	CHECK(memcmp(inc.v4, ref.v4, sizeof(inc.v4)) == 0);
+	CHECK(memcmp(inc.psqt, ref.psqt, sizeof(inc.psqt)) == 0);
+	CHECK(nnue_eval_from_acc(net, &inc, &gs) == nnue_eval(net, &gs));
+
+	/* SNN4 round-trip load and 4-thread Lazy SMP exact minimax parity. */
+	FILE *fp = fopen(path, "wb");
+	CHECK(fp != NULL);
+	CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+	CHECK(fwrite(net->v4.ft_weight, sizeof(net->v4.ft_weight), 1, fp) == 1);
+	CHECK(fwrite(net->v4.ft_bias, sizeof(net->v4.ft_bias), 1, fp) == 1);
+	CHECK(fwrite(net->v4.psqt_weight, sizeof(net->v4.psqt_weight), 1, fp) == 1);
+	CHECK(fwrite(net->v4.stacks, sizeof(net->v4.stacks), 1, fp) == 1);
+	fclose(fp);
+	CHECK(nnue_load(dst, path) && dst->arch == NNUE_ARCH_V4);
+	CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+	i32 ref_score = ref_nnue_search(&gs, net, 3, 0, nullptr);
+	u64 nodes = 0;
+	search_set_threads(4);
+	struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+	search_set_threads(1);
+	CHECK(res.depth == 3 && res.score == ref_score && nodes > 0,
+	      " v4 depth=%d score=%d ref=%d", res.depth, res.score, ref_score);
+
+	remove(path);
+	free(net);
+	free(dst);
+}
+
+static void fill_dummy_nnue_v5(struct nnue_net *net)
+{
+	u64 rng = 0x517cc1b727220a95ULL;
+
+	net->arch = NNUE_ARCH_V5;
+	for (i32 f = 0; f < NNUE_V5_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v5.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 117) - 58);
+		}
+		for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v5.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v5.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+		struct nnue_v4_layer_stack *s = &net->v5.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+}
+
+static void fill_dummy_nnue_v5s(struct nnue_net *net)
+{
+	u64 rng = 0xd6e8feb86659fd93ULL;
+
+	net->arch = NNUE_ARCH_V5S;
+	for (i32 f = 0; f < NNUE_V5_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v5s.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 117) - 58);
+		}
+		for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v5s.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v5s.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_NUM_BUCKETS; b++) {
+		struct nnue_v5s_layer_stack *s = &net->v5s.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V2_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+}
+
+static bool has_feat(const i32 *arr, size_t n, i32 target)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (arr[i] == target)
+			return true;
+	}
+	return false;
+}
+
+static void test_nnue_v5_features_search_and_load(void)
+{
+	struct nnue_net *net = malloc(sizeof(*net));
+	struct nnue_net *dst = malloc(sizeof(*dst));
+	struct nnue_accumulator acc, inc, ref;
+	struct gamestate gs, prev;
+	struct undo_turn u;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	i32 glob[NNUE_MAX_ACTIVE];
+	i32 local[NNUE_V5_MAX_LOCAL_ACTIVE];
+	bool seen[NNUE_V5_NUM_FEATURES] = { 0 };
+	u8 vacate[SQUARE_NB] = { 0 };
+
+	CHECK(net != NULL && dst != NULL);
+
+	/* Tail-chase uncoiling: head A1 walled in by A2 and own tail B1. */
+	const enum square w_coil[] = { SQ_A1, SQ_A2, SQ_B2, SQ_B1 };
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_coil, 4, 90, 0);
+	make_snake(&gs.black, b_segs, 3, 90, 0);
+	fill_player_vacate(&gs.white, vacate);
+	fill_player_vacate(&gs.black, vacate);
+	CHECK(vacate[SQ_B1] == 1 && vacate[SQ_B2] == 2 && vacate[SQ_A2] == 3);
+
+	size_t n_g = nnue_extract_v3_global_features(&gs, 0, glob);
+	size_t n_l = nnue_extract_v5_local_features(&gs, 0, vacate, player_tail_sq(&gs.white),
+						    player_tail_sq(&gs.black), local);
+	CHECK(n_g > 0 && n_g <= NNUE_MAX_ACTIVE);
+	CHECK(n_l > 0 && n_l <= NNUE_V5_MAX_LOCAL_ACTIVE);
+	for (size_t i = 0; i < n_g; i++) {
+		CHECK(glob[i] >= 0 && glob[i] < NNUE_V3_GLOBAL_FEATURES, " g=%d", glob[i]);
+		CHECK(!seen[glob[i]], " dup g=%d", glob[i]);
+		seen[glob[i]] = true;
+	}
+	for (size_t i = 0; i < n_l; i++) {
+		CHECK(local[i] >= NNUE_V3_GLOBAL_FEATURES && local[i] < NNUE_V5_NUM_FEATURES, " l=%d", local[i]);
+		CHECK(!seen[local[i]], " dup l=%d", local[i]);
+		seen[local[i]] = true;
+	}
+	/* Static reach=0 while time-aware reach escapes past vacating tail at step 1. */
+	CHECK(!has_feat(local, n_l, NNUE_V3_US_REACH + 0));
+	CHECK(!has_feat(local, n_l, NNUE_V5_US_TAIL_STATIC));
+	CHECK(has_feat(local, n_l, NNUE_V5_US_TAIL_BFS + 0));
+	CHECK(has_feat(local, n_l, NNUE_V5_TV_US_CAN_TAIL));
+	CHECK(has_feat(local, n_l, NNUE_V5_US_TV_REACH + 15));
+
+	/* With grow=1, tail stays stuck on step 1 -> cannot escape. */
+	memset(vacate, 0, sizeof(vacate));
+	gs.white.grow = 1;
+	fill_player_vacate(&gs.white, vacate);
+	fill_player_vacate(&gs.black, vacate);
+	CHECK(vacate[SQ_B1] == 2);
+	n_l = nnue_extract_v5_local_features(&gs, 0, vacate, player_tail_sq(&gs.white),
+					     player_tail_sq(&gs.black), local);
+	CHECK(!has_feat(local, n_l, NNUE_V5_TV_US_CAN_TAIL));
+	CHECK(!has_feat(local, n_l, NNUE_V5_US_TV_REACH + 0));
+
+	/* Test both SNN5 (FT=384) and SNN5s (FT=256): incremental, vacate parity, load, Lazy SMP. */
+	for (int variant = 0; variant < 2; variant++) {
+		bool is_small = variant == 1;
+		const char *path = is_small ? "/tmp/test_snn5s.bin" : "/tmp/test_snn5.bin";
+		struct nnue_header h = {
+			.magic = NNUE_V5_MAGIC,
+			.version = NNUE_V5_VERSION,
+			.num_features = NNUE_V5_NUM_FEATURES,
+			.ft_size = is_small ? NNUE_FT_SIZE : NNUE_V4_FT_SIZE,
+			.l1_size = NNUE_L1_SIZE,
+			.l2_size = NNUE_L2_SIZE,
+			.num_buckets = NNUE_NUM_BUCKETS,
+			.qa = NNUE_QA,
+			.qb = NNUE_QB,
+			.eval_scale = NNUE_EVAL_SCALE,
+		};
+
+		if (is_small)
+			fill_dummy_nnue_v5s(net);
+		else
+			fill_dummy_nnue_v5(net);
+
+		init_gamestate(&gs);
+		make_snake(&gs.white, w_segs, 3, 95, 0);
+		make_snake(&gs.black, b_segs, 3, 95, 0);
+		bb_set_sq(&gs.food, SQ_B3);
+		bb_set_sq(&gs.food, SQ_F6);
+
+		nnue_refresh(net, &acc, &gs);
+		prev = gs;
+		do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+		nnue_update(net, &inc, &acc, &prev, &gs);
+		nnue_refresh(net, &ref, &gs);
+		if (is_small)
+			CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0);
+		else
+			CHECK(memcmp(inc.v4, ref.v4, sizeof(inc.v4)) == 0);
+		CHECK(memcmp(inc.psqt, ref.psqt, sizeof(inc.psqt)) == 0);
+
+		memset(vacate, 0, sizeof(vacate));
+		fill_player_vacate(&gs.white, vacate);
+		fill_player_vacate(&gs.black, vacate);
+		i32 e_inc = nnue_eval_from_acc(net, &inc, &gs);
+		i32 e_ref = nnue_eval(net, &gs);
+		i32 e_vac = nnue_eval_v5_with_vacate(net, &gs, vacate, player_tail_sq(&gs.white),
+						     player_tail_sq(&gs.black));
+		CHECK(e_inc == e_ref && e_ref == e_vac, " v=%d %d/%d/%d", variant, e_inc, e_ref, e_vac);
+
+		FILE *fp = fopen(path, "wb");
+		CHECK(fp != NULL);
+		CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+		if (is_small) {
+			CHECK(fwrite(net->v5s.ft_weight, sizeof(net->v5s.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v5s.ft_bias, sizeof(net->v5s.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v5s.psqt_weight, sizeof(net->v5s.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v5s.stacks, sizeof(net->v5s.stacks), 1, fp) == 1);
+		} else {
+			CHECK(fwrite(net->v5.ft_weight, sizeof(net->v5.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v5.ft_bias, sizeof(net->v5.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v5.psqt_weight, sizeof(net->v5.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v5.stacks, sizeof(net->v5.stacks), 1, fp) == 1);
+		}
+		fclose(fp);
+		CHECK(nnue_load(dst, path) && dst->arch == (is_small ? NNUE_ARCH_V5S : NNUE_ARCH_V5));
+		CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+		i32 ref_score = ref_nnue_search(&gs, net, 3, 0, nullptr);
+		u64 nodes = 0;
+		search_set_threads(4);
+		struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+		search_set_threads(1);
+		CHECK(res.depth == 3 && res.score == ref_score && nodes > 0,
+		      " v=%d depth=%d score=%d ref=%d", variant, res.depth, res.score, ref_score);
+		remove(path);
+	}
+
+	free(net);
+	free(dst);
+}
+
+static void fill_dummy_nnue_v6(struct nnue_net *net)
+{
+	u64 rng = 0x243f6a8885a308d3ULL;
+
+	net->arch = NNUE_ARCH_V6;
+	for (i32 f = 0; f < NNUE_V6_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v6.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 133) - 66);
+		}
+		for (i32 b = 0; b < NNUE_V6_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v6.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v6.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_V6_NUM_BUCKETS; b++) {
+		struct nnue_v4_layer_stack *s = &net->v6.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+	nnue_prepare_psqt(net);
+}
+
+static void fill_dummy_nnue_v6s(struct nnue_net *net)
+{
+	u64 rng = 0x13198a2e03707344ULL;
+
+	net->arch = NNUE_ARCH_V6S;
+	for (i32 f = 0; f < NNUE_V6_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v6s.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 133) - 66);
+		}
+		for (i32 b = 0; b < NNUE_V6_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v6s.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v6s.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_V6_NUM_BUCKETS; b++) {
+		struct nnue_v5s_layer_stack *s = &net->v6s.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V2_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+	nnue_prepare_psqt(net);
+}
+
+static void test_nnue_v6_features_search_and_load(void)
+{
+	struct nnue_net *net = nnue_alloc();
+	struct nnue_net *dst = nnue_alloc();
+	struct nnue_accumulator acc, inc, ref;
+	struct gamestate gs, prev;
+	struct undo_turn u;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	i32 glob[NNUE_MAX_ACTIVE];
+	i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+	bool seen[NNUE_V6_NUM_FEATURES] = { 0 };
+	u8 vacate[SQUARE_NB] = { 0 };
+	bool tv_sep = false;
+
+	CHECK(net != NULL && dst != NULL);
+
+	/* Checkerboard parity trap: head B2 (even) surrounded so only {A2, B3, C2, B1} (4 odd) are reachable. */
+	const enum square w_par[] = { SQ_B2, SQ_A1, SQ_A3, SQ_C3, SQ_C1, SQ_D2, SQ_B4, SQ_A4 };
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_par, 3, 90, 0);
+	gs.white.body = (struct bitboard){ 0, 0 };
+	for (enum square sq = SQ_A1; sq < SQUARE_NB; sq++) {
+		if (sq != SQ_B2 && sq != SQ_A2 && sq != SQ_B3 && sq != SQ_C2 && sq != SQ_B1)
+			bb_set_sq(&gs.white.body, sq);
+	}
+	make_snake(&gs.black, b_segs, 3, 90, 0);
+	gs.black.body = (struct bitboard){ 0, 0 };
+	gs.white.head = SQ_B2;
+	gs.black.head = SQ_J10;
+	gs.white.length = 3;
+	/* Fill vacate with 127 so walls stay blocked during parity check. */
+	memset(vacate, 127, sizeof(vacate));
+	size_t n_g = nnue_extract_v3_global_features(&gs, 0, glob);
+	size_t n_l = nnue_extract_v6_local_features(&gs, 0, vacate, SQ_NONE, SQ_NONE, local, &tv_sep);
+	CHECK(n_g > 0 && n_g <= NNUE_MAX_ACTIVE);
+	CHECK(n_l > 0 && n_l <= NNUE_V6_MAX_LOCAL_ACTIVE);
+	for (size_t i = 0; i < n_g; i++) {
+		CHECK(glob[i] >= 0 && glob[i] < NNUE_V3_GLOBAL_FEATURES, " g=%d", glob[i]);
+		CHECK(!seen[glob[i]], " dup g=%d", glob[i]);
+		seen[glob[i]] = true;
+	}
+	for (size_t i = 0; i < n_l; i++) {
+		CHECK(local[i] >= NNUE_V3_GLOBAL_FEATURES && local[i] < NNUE_V6_NUM_FEATURES, " l=%d", local[i]);
+		CHECK(!seen[local[i]], " dup l=%d", local[i]);
+		seen[local[i]] = true;
+	}
+	/* reach=4 >= len=3 (margin=+1), but max_steps=1 < len=3 (par_margin=-2, waste=3). */
+	CHECK(tv_sep);
+	CHECK(has_feat(local, n_l, NNUE_V6_TV_SEPARATED));
+	CHECK(has_feat(local, n_l, NNUE_V6_TV_US_MARGIN + 3));
+	CHECK(has_feat(local, n_l, NNUE_V6_TV_US_PAR_MARGIN + 2));
+	CHECK(has_feat(local, n_l, NNUE_V6_US_PAR_WASTE + 0));
+	CHECK(has_feat(local, n_l, NNUE_V6_US_PAR_WASTE + 1));
+	CHECK(!has_feat(local, n_l, NNUE_V6_US_PAR_WASTE + 2));
+
+	/* Opponent tail reachability: White head C1 is adjacent to vacating Black tail D1 (step 1). */
+	const enum square w_cut[] = { SQ_C1, SQ_B1, SQ_A1 };
+	const enum square b_cut[] = { SQ_D3, SQ_D2, SQ_D1 };
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_cut, 3, 90, 0);
+	make_snake(&gs.black, b_cut, 3, 90, 0);
+	memset(vacate, 0, sizeof(vacate));
+	fill_player_vacate(&gs.white, vacate);
+	fill_player_vacate(&gs.black, vacate);
+	n_l = nnue_extract_v6_local_features(&gs, 0, vacate, player_tail_sq(&gs.white),
+					     player_tail_sq(&gs.black), local, &tv_sep);
+	CHECK(!tv_sep);
+	CHECK(has_feat(local, n_l, NNUE_V6_US_OPP_TAIL_BFS + 0));
+	CHECK(has_feat(local, n_l, NNUE_V6_TV_US_CAN_OPP_TAIL));
+
+	/* Both SNN6 (FT=384) and SNN6s (FT=256): incremental, vacate parity, load, Lazy SMP. */
+	for (int variant = 0; variant < 2; variant++) {
+		bool is_small = variant == 1;
+		const char *path = is_small ? "/tmp/test_snn6s.bin" : "/tmp/test_snn6.bin";
+		struct nnue_header h = {
+			.magic = NNUE_V6_MAGIC,
+			.version = NNUE_V6_VERSION,
+			.num_features = NNUE_V6_NUM_FEATURES,
+			.ft_size = is_small ? NNUE_FT_SIZE : NNUE_V4_FT_SIZE,
+			.l1_size = NNUE_L1_SIZE,
+			.l2_size = NNUE_L2_SIZE,
+			.num_buckets = NNUE_V6_NUM_BUCKETS,
+			.qa = NNUE_QA,
+			.qb = NNUE_QB,
+			.eval_scale = NNUE_EVAL_SCALE,
+		};
+
+		if (is_small)
+			fill_dummy_nnue_v6s(net);
+		else
+			fill_dummy_nnue_v6(net);
+
+		init_gamestate(&gs);
+		make_snake(&gs.white, w_segs, 3, 95, 0);
+		make_snake(&gs.black, b_segs, 3, 95, 0);
+		bb_set_sq(&gs.food, SQ_B3);
+		bb_set_sq(&gs.food, SQ_F6);
+
+		nnue_refresh(net, &acc, &gs);
+		prev = gs;
+		do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+		nnue_update(net, &inc, &acc, &prev, &gs);
+		nnue_refresh(net, &ref, &gs);
+		if (is_small)
+			CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0);
+		else
+			CHECK(memcmp(inc.v4, ref.v4, sizeof(inc.v4)) == 0);
+		CHECK(memcmp(inc.psqt, ref.psqt, sizeof(inc.psqt)) == 0);
+
+		memset(vacate, 0, sizeof(vacate));
+		fill_player_vacate(&gs.white, vacate);
+		fill_player_vacate(&gs.black, vacate);
+		i32 e_inc = nnue_eval_from_acc(net, &inc, &gs);
+		i32 e_ref = nnue_eval(net, &gs);
+		i32 e_vac = nnue_eval_v5_with_vacate(net, &gs, vacate, player_tail_sq(&gs.white),
+						     player_tail_sq(&gs.black));
+		CHECK(e_inc == e_ref && e_ref == e_vac, " v=%d %d/%d/%d", variant, e_inc, e_ref, e_vac);
+
+		FILE *fp = fopen(path, "wb");
+		CHECK(fp != NULL);
+		CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+		if (is_small) {
+			CHECK(fwrite(net->v6s.ft_weight, sizeof(net->v6s.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v6s.ft_bias, sizeof(net->v6s.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v6s.psqt_weight, sizeof(net->v6s.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v6s.stacks, sizeof(net->v6s.stacks), 1, fp) == 1);
+		} else {
+			CHECK(fwrite(net->v6.ft_weight, sizeof(net->v6.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v6.ft_bias, sizeof(net->v6.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v6.psqt_weight, sizeof(net->v6.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v6.stacks, sizeof(net->v6.stacks), 1, fp) == 1);
+		}
+		fclose(fp);
+		CHECK(nnue_load(dst, path) && dst->arch == (is_small ? NNUE_ARCH_V6S : NNUE_ARCH_V6));
+		CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+		i32 ref_score = ref_nnue_search(&gs, net, 3, 0, nullptr);
+		u64 nodes = 0;
+		search_set_threads(4);
+		struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+		search_set_threads(1);
+		CHECK(res.depth == 3 && res.score == ref_score && nodes > 0,
+		      " v=%d depth=%d score=%d ref=%d", variant, res.depth, res.score, ref_score);
+		remove(path);
+	}
+
+	free(net);
+	free(dst);
+}
+
+static void fill_dummy_nnue_v7(struct nnue_net *net)
+{
+	u64 rng = 0x9e3779b97f4a7c15ULL;
+
+	net->arch = NNUE_ARCH_V7;
+	for (i32 f = 0; f < NNUE_V7_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v7.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 127) - 63);
+		}
+		for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v7.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v7.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+		struct nnue_v4_layer_stack *s = &net->v7.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+	nnue_prepare_psqt(net);
+}
+
+static void fill_dummy_nnue_v7s(struct nnue_net *net)
+{
+	u64 rng = 0xd1b54a32d192ed03ULL;
+
+	net->arch = NNUE_ARCH_V7S;
+	for (i32 f = 0; f < NNUE_V7_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v7s.ft_weight[f][i] = (i16)((i32)((rng >> 56) % 127) - 63);
+		}
+		for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v7s.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v7s.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+		struct nnue_v5s_layer_stack *s = &net->v7s.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V2_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QA * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+	nnue_prepare_psqt(net);
+}
+
+static void test_nnue_v7_features_search_and_load(void)
+{
+	struct nnue_net *net = nnue_alloc();
+	struct nnue_net *dst = nnue_alloc();
+	struct nnue_accumulator acc, inc, ref;
+	struct gamestate gs, prev;
+	struct undo_turn u;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	i32 glob[NNUE_MAX_ACTIVE];
+	i32 local[NNUE_V7_MAX_LOCAL_ACTIVE];
+	bool seen[NNUE_V7_NUM_FEATURES] = { 0 };
+	u8 vacate[SQUARE_NB];
+	i32 bucket = -1;
+
+	CHECK(net != NULL && dst != NULL);
+
+	/* Split-chamber pinch trap: White head C2 separates {B2, A2} (2 squares, tail at A2) and {D2} (1 square). */
+	init_gamestate(&gs);
+	gs.white.body = (struct bitboard){ 0, 0 };
+	gs.black.body = (struct bitboard){ 0, 0 };
+	for (enum square sq = SQ_A1; sq < SQUARE_NB; sq++) {
+		if (sq != SQ_A2 && sq != SQ_B2 && sq != SQ_C2 && sq != SQ_D2 && sq != SQ_J10 && sq != SQ_J9)
+			bb_set_sq(&gs.white.body, sq);
+	}
+	gs.white.head = SQ_C2;
+	gs.white.length = 4;
+	gs.white.health = 2;
+	gs.black.head = SQ_J10;
+	gs.black.length = 3;
+	gs.black.health = 50;
+	memset(vacate, 127, sizeof(vacate));
+	size_t n_g = nnue_extract_v3_global_features(&gs, 0, glob);
+	size_t n_l = nnue_extract_v7_local_features(&gs, 0, vacate, SQ_A2, SQ_NONE, local, &bucket);
+	CHECK(n_g > 0 && n_g <= NNUE_MAX_ACTIVE);
+	CHECK(n_l > 0 && n_l <= NNUE_V7_MAX_LOCAL_ACTIVE);
+	CHECK(bucket == 8, " expected sep_mid bucket 8 for tot_len=7, got %d", bucket);
+	for (size_t i = 0; i < n_g; i++) {
+		CHECK(glob[i] >= 0 && glob[i] < NNUE_V3_GLOBAL_FEATURES, " g=%d", glob[i]);
+		CHECK(!seen[glob[i]], " dup g=%d", glob[i]);
+		seen[glob[i]] = true;
+	}
+	for (size_t i = 0; i < n_l; i++) {
+		CHECK(local[i] >= NNUE_V3_GLOBAL_FEATURES && local[i] < NNUE_V7_NUM_FEATURES, " l=%d", local[i]);
+		CHECK(!seen[local[i]], " dup l=%d", local[i]);
+		seen[local[i]] = true;
+	}
+	/* Total reach=3 (margin=-1), best chamber=2 (margin=-2, <0 and >=-3), split=1, tail in best chamber=1, no food=1. */
+	CHECK(has_feat(local, n_l, NNUE_V7_US_SPLIT));
+	CHECK(has_feat(local, n_l, NNUE_V7_US_CHAMBER_MARGIN + 2));
+	CHECK(!has_feat(local, n_l, NNUE_V7_US_CHAMBER_MARGIN + 1));
+	CHECK(has_feat(local, n_l, NNUE_V7_US_CHAMBER_TAIL));
+	CHECK(has_feat(local, n_l, NNUE_V7_US_STARVE + 0));
+	CHECK(has_feat(local, n_l, NNUE_V7_US_STARVE + 1));
+
+	/* Check late separated bucket 9 (tot_len >= 46) and exact food starvation boundary (hp=1, bfs=1 survives). */
+	bb_set_sq(&gs.food, SQ_D2);
+	gs.white.health = 1;
+	gs.white.length = 26;
+	gs.black.length = 20;
+	n_l = nnue_extract_v7_local_features(&gs, 0, vacate, SQ_A2, SQ_NONE, local, &bucket);
+	CHECK(bucket == 9, " expected sep_late bucket 9 for tot_len=46, got %d", bucket);
+	CHECK(!has_feat(local, n_l, NNUE_V7_US_STARVE + 0));
+	CHECK(!has_feat(local, n_l, NNUE_V7_US_STARVE + 1));
+	CHECK(has_feat(local, n_l, NNUE_V7_US_STARVE + 2));
+
+	/* Both SNN7 (FT=384) and SNN7s (FT=256): incremental, vacate parity, load, Lazy SMP. */
+	for (int variant = 0; variant < 2; variant++) {
+		bool is_small = variant == 1;
+		const char *path = is_small ? "/tmp/test_snn7s.bin" : "/tmp/test_snn7.bin";
+		struct nnue_header h = {
+			.magic = NNUE_V7_MAGIC,
+			.version = NNUE_V7_VERSION,
+			.num_features = NNUE_V7_NUM_FEATURES,
+			.ft_size = is_small ? NNUE_FT_SIZE : NNUE_V4_FT_SIZE,
+			.l1_size = NNUE_L1_SIZE,
+			.l2_size = NNUE_L2_SIZE,
+			.num_buckets = NNUE_V7_NUM_BUCKETS,
+			.qa = NNUE_QA,
+			.qb = NNUE_QB,
+			.eval_scale = NNUE_EVAL_SCALE,
+		};
+
+		if (is_small)
+			fill_dummy_nnue_v7s(net);
+		else
+			fill_dummy_nnue_v7(net);
+
+		init_gamestate(&gs);
+		make_snake(&gs.white, w_segs, 3, 95, 0);
+		make_snake(&gs.black, b_segs, 3, 95, 0);
+		bb_set_sq(&gs.food, SQ_B3);
+		bb_set_sq(&gs.food, SQ_F6);
+
+		nnue_refresh(net, &acc, &gs);
+		prev = gs;
+		do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+		nnue_update(net, &inc, &acc, &prev, &gs);
+		nnue_refresh(net, &ref, &gs);
+		if (is_small)
+			CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0);
+		else
+			CHECK(memcmp(inc.v4, ref.v4, sizeof(inc.v4)) == 0);
+		CHECK(memcmp(inc.psqt, ref.psqt, sizeof(inc.psqt)) == 0);
+
+		memset(vacate, 0, sizeof(vacate));
+		fill_player_vacate(&gs.white, vacate);
+		fill_player_vacate(&gs.black, vacate);
+		i32 e_inc = nnue_eval_from_acc(net, &inc, &gs);
+		i32 e_ref = nnue_eval(net, &gs);
+		i32 e_vac = nnue_eval_v5_with_vacate(net, &gs, vacate, player_tail_sq(&gs.white),
+						     player_tail_sq(&gs.black));
+		CHECK(e_inc == e_ref && e_ref == e_vac, " v=%d %d/%d/%d", variant, e_inc, e_ref, e_vac);
+
+		FILE *fp = fopen(path, "wb");
+		CHECK(fp != NULL);
+		CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+		if (is_small) {
+			CHECK(fwrite(net->v7s.ft_weight, sizeof(net->v7s.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v7s.ft_bias, sizeof(net->v7s.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v7s.psqt_weight, sizeof(net->v7s.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v7s.stacks, sizeof(net->v7s.stacks), 1, fp) == 1);
+		} else {
+			CHECK(fwrite(net->v7.ft_weight, sizeof(net->v7.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v7.ft_bias, sizeof(net->v7.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v7.psqt_weight, sizeof(net->v7.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v7.stacks, sizeof(net->v7.stacks), 1, fp) == 1);
+		}
+		fclose(fp);
+		CHECK(nnue_load(dst, path) && dst->arch == (is_small ? NNUE_ARCH_V7S : NNUE_ARCH_V7));
+		CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+		i32 ref_score = ref_nnue_search(&gs, net, 3, 0, nullptr);
+		u64 nodes = 0;
+		search_set_threads(4);
+		struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+		search_set_threads(1);
+		CHECK(res.depth == 3 && res.score == ref_score && nodes > 0,
+		      " v=%d depth=%d score=%d ref=%d", variant, res.depth, res.score, ref_score);
+		remove(path);
+	}
+
+	free(net);
+	free(dst);
+}
+
+static void fill_dummy_nnue_v8(struct nnue_net *net)
+{
+	u64 rng = 0x517cc1b727220a95ULL;
+
+	net->arch = NNUE_ARCH_V8;
+	for (i32 f = 0; f < NNUE_V7_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v8.ft_weight[f][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v8.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_V4_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v8.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+		struct nnue_v4_layer_stack *s = &net->v8.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+	nnue_prepare_psqt(net);
+}
+
+static void fill_dummy_nnue_v8s(struct nnue_net *net)
+{
+	u64 rng = 0xa24baed4963ee407ULL;
+
+	net->arch = NNUE_ARCH_V8S;
+	for (i32 f = 0; f < NNUE_V7_NUM_FEATURES; f++) {
+		for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v8s.ft_weight[f][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			net->v8s.psqt_weight[f][b] = (i32)((rng >> 48) % 16000) - 8000;
+		}
+	}
+	for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+		rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+		net->v8s.ft_bias[i] = (i16)((i32)((rng >> 56) % 129) - 64);
+	}
+	for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++) {
+		struct nnue_v5s_layer_stack *s = &net->v8s.stacks[b];
+
+		for (i32 j = 0; j < NNUE_L1_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V2_L1_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l1_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l1_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 j = 0; j < NNUE_L2_SIZE; j++) {
+			for (i32 i = 0; i < NNUE_V4_L2_IN; i++) {
+				rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+				s->l2_weight[j][i] = (i8)((i32)((rng >> 56) % 127) - 63);
+			}
+			s->l2_bias[j] = (j - 16) * NNUE_QB;
+		}
+		for (i32 i = 0; i < NNUE_V4_L3_IN; i++) {
+			rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+			s->l3_weight[i] = (i8)((i32)((rng >> 56) % 127) - 63);
+		}
+		s->l3_bias = b * NNUE_QB;
+	}
+	nnue_prepare_psqt(net);
+}
+
+static void test_nnue_v8_features_search_and_load(void)
+{
+	struct nnue_net *net = nnue_alloc();
+	struct nnue_net *dst = nnue_alloc();
+	struct nnue_accumulator acc, inc, ref;
+	struct gamestate gs, prev;
+	struct undo_turn u;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+	u8 vacate[SQUARE_NB];
+
+	CHECK(net != NULL && dst != NULL);
+
+	for (int variant = 0; variant < 2; variant++) {
+		bool is_small = variant == 1;
+		const char *path = is_small ? "/tmp/test_snn8s.bin" : "/tmp/test_snn8.bin";
+		struct nnue_header h = {
+			.magic = NNUE_V8_MAGIC,
+			.version = NNUE_V8_VERSION,
+			.num_features = NNUE_V7_NUM_FEATURES,
+			.ft_size = is_small ? NNUE_FT_SIZE : NNUE_V4_FT_SIZE,
+			.l1_size = NNUE_L1_SIZE,
+			.l2_size = NNUE_L2_SIZE,
+			.num_buckets = NNUE_V7_NUM_BUCKETS,
+			.qa = NNUE_QA,
+			.qb = NNUE_QB,
+			.eval_scale = NNUE_EVAL_SCALE,
+		};
+
+		if (is_small)
+			fill_dummy_nnue_v8s(net);
+		else
+			fill_dummy_nnue_v8(net);
+
+		init_gamestate(&gs);
+		make_snake(&gs.white, w_segs, 3, 95, 0);
+		make_snake(&gs.black, b_segs, 3, 95, 0);
+		bb_set_sq(&gs.food, SQ_B3);
+		bb_set_sq(&gs.food, SQ_F6);
+
+		nnue_refresh(net, &acc, &gs);
+		prev = gs;
+		do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+		nnue_update(net, &inc, &acc, &prev, &gs);
+		nnue_refresh(net, &ref, &gs);
+		if (is_small)
+			CHECK(memcmp(inc.v, ref.v, sizeof(inc.v)) == 0);
+		else
+			CHECK(memcmp(inc.v4, ref.v4, sizeof(inc.v4)) == 0);
+		CHECK(memcmp(inc.psqt, ref.psqt, sizeof(inc.psqt)) == 0);
+
+		memset(vacate, 0, sizeof(vacate));
+		fill_player_vacate(&gs.white, vacate);
+		fill_player_vacate(&gs.black, vacate);
+		i32 e_inc = nnue_eval_from_acc(net, &inc, &gs);
+		i32 e_ref = nnue_eval(net, &gs);
+		i32 e_vac = nnue_eval_v5_with_vacate(net, &gs, vacate, player_tail_sq(&gs.white),
+						     player_tail_sq(&gs.black));
+		CHECK(e_inc == e_ref && e_ref == e_vac, " v=%d %d/%d/%d", variant, e_inc, e_ref, e_vac);
+
+		FILE *fp = fopen(path, "wb");
+		CHECK(fp != NULL);
+		CHECK(fwrite(&h, sizeof(h), 1, fp) == 1);
+		if (is_small) {
+			CHECK(fwrite(net->v8s.ft_weight, sizeof(net->v8s.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v8s.ft_bias, sizeof(net->v8s.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v8s.psqt_weight, sizeof(net->v8s.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v8s.stacks, sizeof(net->v8s.stacks), 1, fp) == 1);
+		} else {
+			CHECK(fwrite(net->v8.ft_weight, sizeof(net->v8.ft_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v8.ft_bias, sizeof(net->v8.ft_bias), 1, fp) == 1);
+			CHECK(fwrite(net->v8.psqt_weight, sizeof(net->v8.psqt_weight), 1, fp) == 1);
+			CHECK(fwrite(net->v8.stacks, sizeof(net->v8.stacks), 1, fp) == 1);
+		}
+		fclose(fp);
+		CHECK(nnue_load(dst, path) && dst->arch == (is_small ? NNUE_ARCH_V8S : NNUE_ARCH_V8));
+		CHECK(nnue_eval(net, &gs) == nnue_eval(dst, &gs));
+
+		i32 ref_score = ref_nnue_search(&gs, net, 3, 0, nullptr);
+		u64 nodes = 0;
+		search_set_threads(4);
+		struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+		search_set_threads(1);
+		CHECK(res.depth == 3 && res.score == ref_score && nodes > 0,
+		      " v=%d depth=%d score=%d ref=%d", variant, res.depth, res.score, ref_score);
+		remove(path);
+	}
+
+	free(net);
+	free(dst);
+}
+
+/* Brute-force depth-2 minimax using stateless nnue_eval to verify incremental search parity. */
+static i32 ref_nnue_search(struct gamestate *gs, const struct nnue_net *net, i32 depth, i32 ply,
+			   enum square *out_move)
+{
+	struct move_list wm, bm;
+	struct undo_turn u;
+	i32 score;
+
+	if (terminal_score(gs, ply, &score))
+		return score;
+	if (depth == 0)
+		return nnue_eval(net, gs);
+
+	gen_legal_moves(gs, &gs->white, &gs->black, &wm);
+	gen_legal_moves(gs, &gs->black, &gs->white, &bm);
+
+	i32 best = -SCORE_INF;
+	enum square best_m = wm.sq[0];
+	for (u8 wi = 0; wi < wm.count; wi++) {
+		i32 worst = SCORE_INF;
+		for (u8 bi = 0; bi < bm.count; bi++) {
+			do_turn(gs, (struct joint_move){ .white = wm.sq[wi], .black = bm.sq[bi] }, &u);
+			i32 s = ref_nnue_search(gs, net, depth - 1, ply + 1, nullptr);
+			undo_turn(gs, &u);
+			if (s < worst)
+				worst = s;
+		}
+		if (worst > best) {
+			best = worst;
+			best_m = wm.sq[wi];
+		}
+	}
+	if (out_move)
+		*out_move = best_m;
+	return best;
+}
+
+static void test_nnue_search_matches_ref_and_hce_limit(void)
+{
+	struct nnue_net *net = malloc(sizeof(*net));
+	struct gamestate gs;
+	u64 nodes = 0;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+
+	CHECK(net != NULL);
+	fill_dummy_nnue(net);
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 99, 0);
+	make_snake(&gs.black, b_segs, 3, 99, 0);
+	bb_set_sq(&gs.food, SQ_B4);
+	bb_set_sq(&gs.food, SQ_F6);
+
+	enum square ref_move = SQ_NONE;
+	i32 ref_score = ref_nnue_search(&gs, net, 3, 0, &ref_move);
+	struct search_result res = iterative_deepening_ex(&gs, 3, net, &nodes, 0);
+	CHECK(res.depth == 3 && res.score == ref_score && res.best_move == ref_move,
+	      " depth=%d score=%d (ref=%d) move=%d (ref=%d)", res.depth, res.score, ref_score,
+	      res.best_move, ref_move);
+	CHECK(nodes > 0);
+
+	/* Node limit aborts cleanly after depth >= 1 without corrupting result or state. */
+	struct gamestate before = gs;
+	struct search_result hce_full = iterative_deepening(&gs, 4);
+	struct search_result hce_ex = iterative_deepening_ex(&gs, 4, nullptr, &nodes, 0);
+	CHECK(hce_full.best_move == hce_ex.best_move && hce_full.score == hce_ex.score);
+
+	struct search_result limited = iterative_deepening_ex(&gs, 8, nullptr, &nodes, 15);
+	CHECK(limited.depth >= 1 && limited.best_move != SQ_NONE);
+	CHECK(memcmp(&gs, &before, sizeof(gs)) == 0, " state mutated after node-limit abort");
+
+	/* Aspiration windows, TT reuse, min-beta, H2H ordering, root FL cut, and root PVS must preserve exact minimax score. */
+	u32 full_opts = SEARCH_ASPIRATION | SEARCH_TT_REUSE | SEARCH_H2H_ORDER |
+			SEARCH_ROOT_FL_CUT | SEARCH_ASP_TIGHT | SEARCH_MIN_BETA | SEARCH_ROOT_PVS;
+	struct search_result asp = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0,
+							    SEARCH_ASPIRATION | SEARCH_TT_REUSE);
+	CHECK(asp.depth == 4 && asp.score == ref_nnue_search(&gs, net, 4, 0, nullptr));
+	struct search_result asp2 = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0,
+							     SEARCH_ASPIRATION | SEARCH_TT_REUSE);
+	CHECK(asp2.depth == 4 && asp2.score == asp.score && asp2.best_move == asp.best_move);
+	struct search_result full_r = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0, full_opts);
+	CHECK(full_r.depth == 4 && full_r.score == asp.score);
+	struct search_result full_r2 = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0, full_opts);
+	CHECK(full_r2.depth == 4 && full_r2.score == asp.score && full_r2.best_move == full_r.best_move);
+	search_set_threads(4);
+	struct search_result full_smp = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0, full_opts);
+	search_set_threads(1);
+	CHECK(full_smp.depth == 4 && full_smp.score == asp.score);
+	/* Guard against inverted window when SEARCH_MIN_BETA runs without SEARCH_ROOT_FL_CUT. */
+	struct search_result mb_only = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0,
+								SEARCH_ASPIRATION | SEARCH_MIN_BETA |
+									SEARCH_ASP_TIGHT);
+	CHECK(mb_only.depth == 4 && mb_only.score == asp.score);
+
+	/* Extensions and Nash root run cleanly without UB/mutation. */
+	struct search_result ext_res = iterative_deepening_opts(&gs, 3, net, &nodes, 0, 0,
+								SEARCH_CORRIDOR_EXT | SEARCH_CORRIDOR_BOTH_EXT);
+	CHECK(ext_res.depth == 3 && ext_res.best_move != SQ_NONE);
+	struct search_result nash_res = iterative_deepening_opts(&gs, 3, net, &nodes, 0, 0, SEARCH_NASH_ROOT);
+	CHECK(nash_res.depth == 3 && nash_res.best_move != SQ_NONE);
+	CHECK(memcmp(&gs, &before, sizeof(gs)) == 0, " state mutated after search opts");
+
+	free(net);
+}
+
+static void test_seed_roundtrip_and_live_log(void)
+{
+	struct gamestate gs, rt;
+	struct undo_turn u;
+	struct seed_position sp, bad;
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_J10, SQ_J11, SQ_I11 };
+
+	/* Post-eat duplicated tail round-trip preserves hash and tail_vacates(). */
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 90, 0);
+	make_snake(&gs.black, b_segs, 3, 90, 0);
+	bb_set_sq(&gs.food, SQ_B3);
+	bb_set_sq(&gs.food, SQ_F6);
+	do_turn(&gs, (struct joint_move){ .white = SQ_B3, .black = SQ_J9 }, &u);
+	CHECK(!tail_vacates(&gs.white));
+	CHECK(sim_fill_seed(&sp, &gs, 77, 1, 2, SEED_FLAG_ONLINE));
+	CHECK(sim_load_seed(&rt, &sp));
+	CHECK(hash_gamestate(&rt) == hash_gamestate(&gs));
+	CHECK(!tail_vacates(&rt.white) && tail_vacates(&rt.black));
+
+	/* Turn-0 stacked start passes; mid-body self-overlap and stray food bits fail. */
+	init_gamestate(&gs);
+	set_player_sq(&gs.white, SQ_B2);
+	set_player_sq(&gs.black, SQ_J10);
+	CHECK(sim_fill_seed(&sp, &gs, 78, 0, 2, 0));
+	CHECK(sim_load_seed(&rt, &sp));
+
+	bad = sp;
+	bad.w_body_n = 4;
+	bad.w_body[0] = SQ_B2;
+	bad.w_body[1] = SQ_B3;
+	bad.w_body[2] = SQ_B2;
+	bad.w_body[3] = SQ_B4;
+	CHECK(!sim_load_seed(&rt, &bad), " mid-body self-overlap should fail");
+
+	bad = sp;
+	bad.food_hi |= (1ULL << 60);
+	CHECK(!sim_load_seed(&rt, &bad), " stray food_hi bit should fail");
+
+	/* Live-game logger: record turns, dedup retry turn, flush on /end with outcome=-1. */
+	const char *dir = "/tmp/test_bs_live_log";
+	const char *p_trv2 = "/tmp/test_bs_live_log/live_games.bin";
+	const char *p_seed = "/tmp/test_bs_live_log/live_seeds.bin";
+	const char *p_meta = "/tmp/test_bs_live_log/live_games.jsonl";
+	remove(p_trv2);
+	remove(p_seed);
+	remove(p_meta);
+
+	struct server_cfg saved_cfg = g_cfg;
+	g_cfg.log_dir = dir;
+	g_cfg.eval_label = "SNN6-384";
+
+	const char *req1_json =
+		"{\"game\":{\"id\":\"g-test-1\"},\"turn\":1,"
+		"\"board\":{\"width\":11,\"height\":11,\"food\":[{\"x\":5,\"y\":5}],"
+		"\"snakes\":[{\"id\":\"me\",\"name\":\"me\",\"health\":99,\"length\":3,"
+		"\"body\":[{\"x\":1,\"y\":2},{\"x\":1,\"y\":1},{\"x\":1,\"y\":1}]},"
+		"{\"id\":\"op\",\"name\":\"Top\\\"Opp\",\"health\":99,\"length\":3,"
+		"\"body\":[{\"x\":9,\"y\":8},{\"x\":9,\"y\":9},{\"x\":9,\"y\":9}]}]},"
+		"\"you\":{\"id\":\"me\",\"name\":\"me\",\"health\":99,\"length\":3,"
+		"\"body\":[{\"x\":1,\"y\":2},{\"x\":1,\"y\":1},{\"x\":1,\"y\":1}]}}";
+	const char *req2_json =
+		"{\"game\":{\"id\":\"g-test-1\"},\"turn\":2,"
+		"\"board\":{\"width\":11,\"height\":11,\"food\":[{\"x\":5,\"y\":5}],"
+		"\"snakes\":[{\"id\":\"me\",\"name\":\"me\",\"health\":98,\"length\":3,"
+		"\"body\":[{\"x\":1,\"y\":3},{\"x\":1,\"y\":2},{\"x\":1,\"y\":1}]},"
+		"{\"id\":\"op\",\"name\":\"Top\\\"Opp\",\"health\":98,\"length\":3,"
+		"\"body\":[{\"x\":9,\"y\":7},{\"x\":9,\"y\":8},{\"x\":9,\"y\":9}]}]},"
+		"\"you\":{\"id\":\"me\",\"name\":\"me\",\"health\":98,\"length\":3,"
+		"\"body\":[{\"x\":1,\"y\":3},{\"x\":1,\"y\":2},{\"x\":1,\"y\":1}]}}";
+	const char *end_json =
+		"{\"game\":{\"id\":\"g-test-1\"},\"turn\":3,"
+		"\"board\":{\"width\":11,\"height\":11,\"food\":[{\"x\":5,\"y\":5}],"
+		"\"snakes\":[{\"id\":\"op\",\"name\":\"Top\\\"Opp\",\"health\":97,\"length\":3,"
+		"\"body\":[{\"x\":9,\"y\":6},{\"x\":9,\"y\":7},{\"x\":9,\"y\":8}]}]},"
+		"\"you\":{\"id\":\"me\",\"name\":\"me\",\"health\":0,\"length\":3,"
+		"\"body\":[{\"x\":1,\"y\":4},{\"x\":1,\"y\":3},{\"x\":1,\"y\":2}]}}";
+
+	cJSON *r1 = cJSON_Parse(req1_json);
+	cJSON *r2 = cJSON_Parse(req2_json);
+	cJSON *re = cJSON_Parse(end_json);
+	struct gamestate s1, s2;
+	bool ho1 = false, ho2 = false;
+	CHECK(r1 && r2 && re);
+	CHECK(parse_move_request(r1, &s1, &ho1) && ho1);
+	CHECK(parse_move_request(r2, &s2, &ho2) && ho2);
+	live_record_turn(r1, &s1, 1, 12);
+	live_record_turn(r1, &s1, 1, 15); /* retry overwrites turn 1 */
+	live_record_turn(r2, &s2, 2, -20);
+	live_flush_game(re);
+	cJSON_Delete(r1);
+	cJSON_Delete(r2);
+	cJSON_Delete(re);
+	live_log_cleanup();
+	g_cfg = saved_cfg;
+
+	FILE *f1 = fopen(p_trv2, "rb");
+	FILE *f2 = fopen(p_seed, "rb");
+	FILE *fm = fopen(p_meta, "r");
+	CHECK(f1 && f2 && fm);
+	struct train_record_v2 recs[3];
+	struct seed_position sps[3];
+	size_t n1 = fread(recs, sizeof(recs[0]), 3, f1);
+	size_t n2 = fread(sps, sizeof(sps[0]), 3, f2);
+	char line[512] = { 0 };
+	CHECK(fgets(line, sizeof(line), fm) != NULL);
+	fclose(f1);
+	fclose(f2);
+	fclose(fm);
+	CHECK(n1 == 2 && n2 == 2, " n1=%zu n2=%zu", n1, n2);
+	CHECK(recs[0].outcome == -1 && recs[0].score == 15);
+	CHECK(recs[1].outcome == -1 && recs[1].score == -20);
+	CHECK(sps[0].outcome == -1 && (sps[0].flags & (SEED_FLAG_ONLINE | SEED_FLAG_LOSS)) == (SEED_FLAG_ONLINE | SEED_FLAG_LOSS));
+	CHECK(strstr(line, "\"outcome\":-1") != NULL);
+	CHECK(strstr(line, "Top_Opp") != NULL);
+	CHECK(sim_load_seed(&rt, &sps[1]) && hash_gamestate(&rt) == hash_gamestate(&s2));
+
+	remove(p_trv2);
+	remove(p_seed);
+	remove(p_meta);
+	rmdir(dir);
+}
+
 int main(void)
 {
 	init_pseudo_moves();
@@ -710,6 +2500,19 @@ int main(void)
 	RUN_TEST(test_parse_move_request_duel);
 	RUN_TEST(test_init_scores_plateau_and_rim);
 	RUN_TEST(test_hash_matches_tail_vacating);
+	RUN_TEST(test_nnue_features_bounds_and_symmetry);
+	RUN_TEST(test_nnue_incremental_matches_refresh);
+	RUN_TEST(test_nnue_bucket_bounds);
+	RUN_TEST(test_nnue_load_roundtrip_and_reject_bad);
+	RUN_TEST(test_nnue_search_matches_ref_and_hce_limit);
+	RUN_TEST(test_nnue_v2_features_search_and_load);
+	RUN_TEST(test_nnue_v3_features_search_and_load);
+	RUN_TEST(test_nnue_v4_features_search_and_load);
+	RUN_TEST(test_nnue_v5_features_search_and_load);
+	RUN_TEST(test_nnue_v6_features_search_and_load);
+	RUN_TEST(test_nnue_v7_features_search_and_load);
+	RUN_TEST(test_nnue_v8_features_search_and_load);
+	RUN_TEST(test_seed_roundtrip_and_live_log);
 
 	printf("\n%d/%d tests passed (%d failed)\n", g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);
 	return g_tests_failed ? 1 : 0;

@@ -112,6 +112,38 @@ static inline bool tail_vacates(const struct player *p)
 	return p->body_ring[p->ring_tail] != p->body_ring[next];
 }
 
+static inline enum square player_tail_sq(const struct player *p)
+{
+	if (p->ring_tail == p->ring_head)
+		return p->head;
+	return p->body_ring[p->ring_tail];
+}
+
+/* Fill static turns-to-vacate countdown per square (1 = vacates next turn; keeps max for stacked tails). */
+static inline void fill_player_vacate(const struct player *p, u8 vacate[SQUARE_NB])
+{
+	u8 grow_off = p->grow;
+	u8 idx = p->ring_tail;
+	u8 count = (u8)((p->ring_head - p->ring_tail) & (MAX_SIZE - 1));
+
+	for (u8 k = 0; k < count; k++) {
+		enum square sq = p->body_ring[idx];
+		if (sq < SQUARE_NB) {
+			i32 val = (i32)k + 1 + (i32)grow_off;
+			u8 v = val > 127 ? 127 : (u8)val;
+			if (v > vacate[sq])
+				vacate[sq] = v;
+		}
+		ring_next(&idx);
+	}
+	if (p->head < SQUARE_NB) {
+		i32 val = (i32)count + 1 + (i32)grow_off;
+		u8 v = val > 127 ? 127 : (u8)val;
+		if (v > vacate[p->head])
+			vacate[p->head] = v;
+	}
+}
+
 void init_player(struct player *p);
 void init_gamestate(struct gamestate *state);
 void init_pseudo_moves(void);

@@ -2,7 +2,20 @@
 snake
 snake-local
 test-rules
+selfplay
+arena
+nnue-check
 *.o
+
+# Training data / weights / venv / live logs
+data/
+logs/
+collector_data/
+tokens.json
+*.bin
+*.pt
+.venv/
+train/__pycache__/
 
 # Editor / language server cache
 .cache/

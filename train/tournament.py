@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Round-robin 1v1 arena comparing HCE and any number of SNN1 NNUE models."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+RESULT_RE = re.compile(r"result:\s+A W=(\d+)\s+D=(\d+)\s+L=(\d+)\s+score=([0-9.]+)%")
+TURNS_RE = re.compile(r"avg turns:\s+([0-9.]+)")
+SPEED_A_RE = re.compile(r"A speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
+SPEED_B_RE = re.compile(r"B speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
+
+
+def parse_contender(raw: str) -> tuple[str, str]:
+    if "=" in raw:
+        name, path = raw.split("=", 1)
+        return name.strip(), path.strip()
+    if raw == "hce":
+        return "hce", "hce"
+    return Path(raw).stem, raw
+
+
+def fit_elo(names: list[str], wins: list[list[float]], games: list[list[int]], anchor: str) -> dict[str, float]:
+    n = len(names)
+    ratings = [0.0] * n
+    lr = 20.0
+    for _ in range(400):
+        grad = [0.0] * n
+        for i in range(n):
+            for j in range(i + 1, n):
+                g = games[i][j]
+                if g == 0:
+                    continue
+                exp_i = 1.0 / (1.0 + 10.0 ** ((ratings[j] - ratings[i]) / 400.0))
+                diff = wins[i][j] - g * exp_i
+                grad[i] += diff
+                grad[j] -= diff
+        for i in range(n):
+            ratings[i] += lr * grad[i] / max(1, sum(games[i]))
+        lr *= 0.995
+
+    # Anchor Elo to HCE (or first contender) = 0.0.
+    anchor_idx = names.index(anchor) if anchor in names else 0
+    base = ratings[anchor_idx]
+    return {names[i]: max(-1000.0, min(1000.0, ratings[i] - base)) for i in range(n)}
+
+
+def run_arena_shard(
+    bin_path: str,
+    path_a: str,
+    path_b: str,
+    games: int,
+    depth: int,
+    nodes: int,
+    time_ms: int,
+    max_turns: int,
+    seed: int,
+) -> tuple[int, int, int, float, int, int, int, int, int]:
+    cmd = [
+        bin_path,
+        "--a",
+        path_a,
+        "--b",
+        path_b,
+        "--games",
+        str(games),
+        "--depth",
+        str(depth),
+        "--nodes",
+        str(nodes),
+        "--time-ms",
+        str(time_ms),
+        "--max-turns",
+        str(max_turns),
+        "--seed",
+        str(seed),
+    ]
+    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    m = RESULT_RE.search(proc.stdout)
+    if not m:
+        raise RuntimeError(f"Could not parse arena output:\n{proc.stdout}")
+    aw, dr, al = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    mt = TURNS_RE.search(proc.stdout)
+    avg_turns = float(mt.group(1)) if mt else 0.0
+    sa = SPEED_A_RE.search(proc.stdout)
+    sb = SPEED_B_RE.search(proc.stdout)
+    anpm, anps = (int(sa.group(1)), int(sa.group(2))) if sa else (0, 0)
+    bnpm, bnps = (int(sb.group(1)), int(sb.group(2))) if sb else (0, 0)
+    return aw, dr, al, avg_turns, games, anpm, anps, bnpm, bnps
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Round-robin 1v1 tournament via ./arena (parallelized across shards).")
+    ap.add_argument("contenders", nargs="+", help="Entries as 'hce', 'weights.bin', or 'label=path'")
+    ap.add_argument("--bin", default="./arena")
+    ap.add_argument("--games", type=int, default=200, help="Even number of mirrored games per pair")
+    ap.add_argument("--depth", type=int, default=4)
+    ap.add_argument("--nodes", type=int, default=0)
+    ap.add_argument("--time-ms", type=int, default=0)
+    ap.add_argument("--max-turns", type=int, default=400)
+    ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Parallel ./arena processes (0 = auto: 8 for --time-ms, up to 20 otherwise)",
+    )
+    args = ap.parse_args()
+
+    if len(args.contenders) < 2:
+        raise SystemExit("Need at least 2 contenders")
+    if args.games < 2 or args.games % 2 != 0:
+        raise SystemExit("--games must be an even integer >= 2")
+
+    cpus = os.cpu_count() or 4
+    if args.workers > 0:
+        workers = args.workers
+    elif args.time_ms > 0:
+        workers = max(1, min(8, cpus // 3))
+    else:
+        workers = max(1, min(20, cpus - 2))
+
+    parsed = [parse_contender(c) for c in args.contenders]
+    names = [p[0] for p in parsed]
+    paths = [p[1] for p in parsed]
+    n = len(names)
+    pairs_total = args.games // 2
+    num_pairs = n * (n - 1) // 2
+    # Shard each matchup so even 1v1 matches utilize all workers; keep exact pair seeds.
+    shards_per_match = max(1, min(pairs_total, (workers + num_pairs - 1) // num_pairs))
+    if num_pairs == 1:
+        shards_per_match = max(1, min(pairs_total, workers))
+
+    w_mat = [[0] * n for _ in range(n)]
+    d_mat = [[0] * n for _ in range(n)]
+    l_mat = [[0] * n for _ in range(n)]
+    pts = [[0.0] * n for _ in range(n)]
+    gms = [[0] * n for _ in range(n)]
+    npm_acc = [0.0] * n
+    nps_acc = [0.0] * n
+    spd_wt = [0.0] * n
+
+    mode = f"depth={args.depth}"
+    if args.nodes > 0:
+        mode += f" nodes={args.nodes}"
+    if args.time_ms > 0:
+        mode += f" time_ms={args.time_ms}"
+    print(f"tournament: {n} contenders, {args.games} mirrored games/pair ({mode}, workers={workers})\n")
+
+    # Build all shard jobs across every matchup so workers stay saturated.
+    jobs: list[tuple[int, int, int, int]] = []
+    match_order: list[tuple[int, int]] = []
+    pair_idx = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            match_order.append((i, j))
+            base_seed = args.seed + pair_idx * max(10000, args.games * 2)
+            base_p, rem_p = divmod(pairs_total, shards_per_match)
+            p_off = 0
+            for s in range(shards_per_match):
+                ps = base_p + (1 if s < rem_p else 0)
+                if ps == 0:
+                    continue
+                jobs.append((i, j, ps * 2, base_seed + p_off * 2))
+                p_off += ps
+            pair_idx += 1
+
+    match_agg: dict[tuple[int, int], list[float]] = {
+        k: [0.0] * 9 for k in match_order
+    }  # aw, dr, al, turns_sum, g_sum, anpm_wt, anps_wt, bnpm_wt, bnps_wt
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {
+            ex.submit(
+                run_arena_shard,
+                args.bin,
+                paths[i],
+                paths[j],
+                g_shard,
+                args.depth,
+                args.nodes,
+                args.time_ms,
+                args.max_turns,
+                s_seed,
+            ): (i, j)
+            for i, j, g_shard, s_seed in jobs
+        }
+        for fut in as_completed(futs):
+            i, j = futs[fut]
+            aw, dr, al, avg_t, gs, anpm, anps, bnpm, bnps = fut.result()
+            wt = max(1.0, avg_t * gs)
+            agg = match_agg[(i, j)]
+            agg[0] += aw
+            agg[1] += dr
+            agg[2] += al
+            agg[3] += avg_t * gs
+            agg[4] += gs
+            agg[5] += anpm * wt
+            agg[6] += anps * wt
+            agg[7] += bnpm * wt
+            agg[8] += bnps * wt
+
+    for i, j in match_order:
+        agg = match_agg[(i, j)]
+        aw, dr, al = int(agg[0]), int(agg[1]), int(agg[2])
+        tot_g = max(1, aw + dr + al)
+        sc = (aw + 0.5 * dr) / tot_g
+        ci95 = 1.96 * math.sqrt(sc * (1.0 - sc) / tot_g)
+        avg_t = agg[3] / max(1.0, agg[4])
+        print(
+            f"  {names[i]} vs {names[j]}: W={aw} D={dr} L={al} "
+            f"({100.0 * sc:.2f}% +/- {100.0 * ci95:.2f}%, avg_turns={avg_t:.1f})"
+        )
+
+        w_mat[i][j], d_mat[i][j], l_mat[i][j] = aw, dr, al
+        w_mat[j][i], d_mat[j][i], l_mat[j][i] = al, dr, aw
+        pts[i][j] = aw + 0.5 * dr
+        pts[j][i] = al + 0.5 * dr
+        gms[i][j] = gms[j][i] = aw + dr + al
+
+        tot_wt = max(1.0, agg[3])
+        npm_acc[i] += agg[5]
+        nps_acc[i] += agg[6]
+        spd_wt[i] += tot_wt
+        npm_acc[j] += agg[7]
+        nps_acc[j] += agg[8]
+        spd_wt[j] += tot_wt
+
+    elos = fit_elo(names, pts, gms, anchor="hce")
+
+    # Pairwise matrix (row score % against col).
+    col_w = max(8, max(len(nm) for nm in names) + 2)
+    print("\nPairwise score% (row vs col):")
+    header = " " * col_w + "".join(f"{nm:>{col_w}}" for nm in names)
+    print(header)
+    for i in range(n):
+        row = f"{names[i]:<{col_w}}"
+        for j in range(n):
+            if i == j:
+                row += f"{'-':>{col_w}}"
+            else:
+                pct = 100.0 * pts[i][j] / max(1, gms[i][j])
+                row += f"{pct:>{col_w - 1}.1f}%"
+        print(row)
+
+    # Standings ranked by Elo.
+    print("\nStandings (Elo anchored at hce = 0.0):")
+    print(f"{'Contender':<{col_w}} {'W':>5} {'D':>5} {'L':>5} {'Score%':>7} {'Elo':>7} {'Nodes/mv':>9} {'Nodes/s':>11}")
+    order = sorted(range(n), key=lambda i: elos[names[i]], reverse=True)
+    for i in order:
+        tw = sum(w_mat[i])
+        td = sum(d_mat[i])
+        tl = sum(l_mat[i])
+        tg = max(1, sum(gms[i]))
+        tp = sum(pts[i])
+        anpm = npm_acc[i] / max(1.0, spd_wt[i])
+        anps = nps_acc[i] / max(1.0, spd_wt[i])
+        print(
+            f"{names[i]:<{col_w}} {tw:>5} {td:>5} {tl:>5} {100.0 * tp / tg:>6.2f}% "
+            f"{elos[names[i]]:>+7.1f} {anpm:>9.0f} {anps:>11.0f}"
+        )
+
+
+if __name__ == "__main__":
+    main()

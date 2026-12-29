@@ -14,5 +14,16 @@
 #include "types.h"
 #include "position.h"
 #include "search.h"
+#include "nnue.h"
 
-int start_server(void);
+struct server_cfg {
+	i32 port;
+	i32 depth;
+	i32 time_ms;
+	i32 threads;
+	const struct nnue_net *net;
+	const char *eval_label;
+	const char *log_dir;
+};
+
+int start_server(const struct server_cfg *cfg);
