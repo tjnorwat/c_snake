@@ -30,16 +30,22 @@ Run the collector and verifier on the host machine using `.venv/bin/python` (the
    .venv/bin/python -u train/collector_server.py \
      --host 0.0.0.0 \
      --port 8780 \
-     --nnue data/nnue_v6_256_g11w_l72.bin \
+     --nnue data/nnue_v6_256_g12w_l74.bin \
      --tokens tokens.json \
-     --job-games 200 \
-     --depth 4
+     --job-games 2000 \
+     --max-jobs 50 \
+     --depth 6 \
+     --depth-hi 8 \
+     --depth-hi-len 30 \
+     --open-noise-turns 6 \
+     --open-eps 0.30 \
+     --mid-eps 0.0
    ```
-   For production data collection, switch to your target settings (e.g. `--job-games 2000 --depth 6 --depth-hi 8 --depth-hi-len 30`, and optionally `--seed-pack data/your_seeds.bin`).
+   *(Optionally add `--seed-pack data/your_seeds.bin` for curated endgame waves.)*
 3. Verify and promote quarantined uploads:
    ```bash
    .venv/bin/python train/verify_shard.py \
-     --nnue data/nnue_v6_256_g11w_l72.bin \
+     --nnue data/nnue_v6_256_g12w_l74.bin \
      --promote
    ```
    If the collector was configured with `--seed-pack`, pass the same `--seed-pack` path to `verify_shard.py`.
@@ -68,16 +74,16 @@ Once enough shards accumulate in `collector_data/approved/` (aim for several mil
      --bucket-power 0.15 \
      --amp bf16
    ```
-   The trainer automatically runs `./nnue-check` parity at the end. (Pass `--topo-cache-dir data/.topo_cache_v6` to stream large corpora straight to VRAM in low RAM. To warm-start instead of training fresh, add `--init-pt data/nnue_v6_256_g11w_l72.pt` with a lower `--lr`, e.g. `1e-4`. For mixed-depth datasets, pass `--data-weights` and `--file-lambdas` in the same order as `--data`.)
+   The trainer automatically runs `./nnue-check` parity at the end. (Pass `--topo-cache-dir data/.topo_cache_v6` to stream large corpora straight to VRAM in low RAM. To warm-start instead of training fresh, add `--init-pt data/nnue_v6_256_g12w_l74.pt` with a lower `--lr`, e.g. `1e-4`. For mixed-depth datasets, pass `--data-weights` and `--file-lambdas` in the same order as `--data`.)
 
 2. **Benchmark at both equal depth and equal-time-equivalent** (never promote on `val_loss` alone; prefer `--calibrate-ms 10` over `--time-ms 10` for full-CPU, zero-jitter runs, and `--gauntlet` when screening multiple candidates against the champion):
    ```bash
    .venv/bin/python -u train/tournament.py \
-     data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin \
+     data/nnue_v6_256_g12w_l74.bin data/cand1.bin data/cand2.bin \
      --games 200 --depth 4 --gauntlet --workers 20
 
    .venv/bin/python -u train/tournament.py \
-     data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin \
+     data/nnue_v6_256_g12w_l74.bin data/cand1.bin data/cand2.bin \
      --games 400 --depth 20 --calibrate-ms 10 --gauntlet
    ```
 
@@ -105,7 +111,7 @@ Example: `gen10_v6s_eg25_d6_5000_v2.bin`
 
 ### Model weights — `nnue_<arch>[_<ft>]_g<N>_<tag>.{bin,pt}`
 
-Example: `nnue_v6_256_g11w_l72.bin` (`.bin` = quantized C engine weights; `.pt` = PyTorch checkpoint)
+Example: `nnue_v6_256_g12w_l74.bin` (`.bin` = quantized C engine weights; `.pt` = PyTorch checkpoint)
 
 | Token | Meaning |
 | --- | --- |

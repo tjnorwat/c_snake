@@ -60,7 +60,7 @@ You do **not** need to run `make server`, `make test`, or install `cjson` to con
 
 The contributor worker automatically downloads the active `.bin` weights from the collector's `/eval` endpoint (cached in `data/` and SHA-256 verified), and seamlessly fetches new weights whenever the host advances to a new generation.
 
-If you prefer to download manually (or pass `--no-auto-update`), grab the active `.bin` from the GitHub Release (`https://github.com/tjnorwat/c_snake/releases/tag/nnue-g11`) into `data/` and verify its SHA-256 against `curl https://<HOST>/collector/status`.
+If you prefer to download manually (or pass `--no-auto-update`), grab the active `.bin` from the GitHub Release (`https://github.com/tjnorwat/c_snake/releases/tag/nnue-g12`) into `data/` and verify its SHA-256 against `curl https://<HOST>/collector/status`.
 
 ### 4. Check Collector Connectivity
 

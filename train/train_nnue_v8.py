@@ -286,18 +286,21 @@ def main() -> None:
         train_bk_t = torch.where(train_gpu["topo"][23], sep_bin_t, len_bin_t)
         bk_counts_t = torch.bincount(train_bk_t, minlength=V7_NUM_BUCKETS)
         print("  train 10-bucket counts (conn 0..7, sep<46, sep>=46):", bk_counts_t.tolist())
-        train_fw_t = st["train_fw_t"]
-        sample_w_t = train_fw_t.clone()
+        sample_w_t = st.pop("train_fw_t")
         if args.bucket_power > 0.0:
             bk_f = bk_counts_t.to(torch.float64)
             w_bk_t = torch.where(bk_counts_t > 0, bk_f.pow(-args.bucket_power), torch.zeros_like(bk_f))
-            sample_w_t *= w_bk_t[train_bk_t]
+            sample_w_t.mul_(w_bk_t[train_bk_t])
         use_weighted = (args.bucket_power > 0.0) or (len(set(d_weights)) > 1)
         if use_weighted:
-            probs_t = sample_w_t / sample_w_t.sum()
-            sample_cdf = torch.cumsum(probs_t, dim=0)
-            sample_cdf[-1] = 1.0
-        del tot_t, len_bin_t, sep_bin_t, train_bk_t, sample_w_t, train_fw_t
+            sample_w_t.div_(sample_w_t.sum())
+            torch.cumsum(sample_w_t, dim=0, out=sample_w_t)
+            sample_w_t[-1] = 1.0
+            sample_cdf = sample_w_t
+        else:
+            del sample_w_t
+        del tot_t, len_bin_t, sep_bin_t, train_bk_t, st
+        torch.cuda.empty_cache()
         gpu_enc = V7GpuEncoder(device, torch)
     else:
         parts = []

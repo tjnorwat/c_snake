@@ -3,7 +3,7 @@
 ## Current Status
 - C23 Battlesnake Duels engine (2 snakes, 11×11 standard rules, no hazards/wrap/random search food spawns).
 - Git repo: pushed on `main` (SHA-256 object format at `https://github.com/tjnorwat/c_snake.git`); do not commit or push unless asked.
-- Active server evaluator: **`SNN6-256` NNUE** (`data/nnue_v6_256_g11w_l72.bin` by default in `main.c`/`server.c`; override with `--nnue PATH` or `--hce`, `--port`, `--depth`, `--time-ms`, `--threads`, `--contempt N` [live default `80`; `search.c` global default stays `0`], `--log-dir DIR` / `--no-log`, default `300 ms` / max depth `20` / `20` Lazy SMP threads, `SEARCH_DEFAULT_FLAGS` = `0x7E8`, live Duel logging to `logs/live_games/`).
+- Active server evaluator: **`SNN6-256` NNUE** (`data/nnue_v6_256_g12w_l74.bin` by default in `main.c`/`server.c`; override with `--nnue PATH` or `--hce`, `--port`, `--depth`, `--time-ms`, `--threads`, `--contempt N` [live default `80`; `search.c` global default stays `0`], `--log-dir DIR` / `--no-log`, default `300 ms` / max depth `20` / `20` Lazy SMP threads, `SEARCH_DEFAULT_FLAGS` = `0x7E8`, live Duel logging to `logs/live_games/`).
 - Target goal: replace HCE with a learned NNUE model trained from self-play once promoted via equal-depth **and** equal-time arena benchmarks.
 
 ## Key Commands
@@ -32,9 +32,9 @@ make tools server local
 
 # 1v1 mirrored match & parallel tournament (prefer --calibrate-ms over --time-ms for full-CPU zero-jitter evals)
 # tournament.py uses fine balanced sharding (~4 shards/worker); --gauntlet tests contenders[1:] vs contenders[0] only
-./arena --a data/nnue_v6_256_g11w_l72.bin --b data/nnue_v6_384_g10_l55.bin --games 120 --depth 20 --nodes-a 16000 --nodes-b 13600
-.venv/bin/python -u train/tournament.py data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin --games 400 --depth 20 --calibrate-ms 10 --gauntlet
-.venv/bin/python -u train/tournament.py data/nnue_v6_256_g11w_l72.bin data/cand1.bin data/cand2.bin --games 400 --depth 20 --calibrate-ms 10
+./arena --a data/nnue_v6_256_g12w_l74.bin --b data/nnue_v6_256_g11w_l72.bin --games 120 --depth 20 --nodes 16000
+.venv/bin/python -u train/tournament.py data/nnue_v6_256_g12w_l74.bin data/cand1.bin data/cand2.bin --games 400 --depth 20 --calibrate-ms 10 --gauntlet
+.venv/bin/python -u train/tournament.py data/nnue_v6_256_g12w_l74.bin data/cand1.bin data/cand2.bin --games 400 --depth 20 --calibrate-ms 10
 .venv/bin/python -u train/tournament.py hce data/nnue_gen1_pure.bin data/nnue_v2_all_pure.bin data/nnue_v3_all_pure.bin data/nnue_v3_g4_pure.bin --games 200 --depth 4 --workers 20
 ```
 
@@ -54,7 +54,7 @@ make tools server local
   - `QA=127`, `QB=64`, `EVAL_SCALE=400`. `nnue.c` has AVX-512BW/VNNI (with fused ZMM `FT + pairwise`, runtime-transposed `psqt_t[bucket][feat]`, runtime `ft_i8` copy for `SNN6`/`SNN7`, `k += 2` unroll for `SNN6`–`SNN8`, and 64-byte-aligned `nnue_alloc()`) and scalar paths; always verify `max_abs_diff=0` via `./nnue-check` after any NNUE or exporter change. Call `nnue_prepare_psqt(net)` if populating `SNN6`–`SNN8` weights directly without `nnue_load()`.
   - `a0` chunks of 16/32 elements are ~100% non-zero in trained `SNN1` nets — do not add branchy zero-chunk skipping without re-measuring.
 - **NNUE SIMD (`nnue.c`, `Makefile`):** `ARCH ?= native` (`make selfplay ARCH=x86-64-v3` for portable AVX2). Full AVX-512BW/VNNI, AVX2, and scalar paths for `SNN1`–`SNN8`/`SNN8s`, verified bit-exact across all 3 ISAs (`avx512 == avx2 == scalar` on 12 models × 1,024 pos, plus bit-exact `TRV2` self-play SHA-256).
-- **Distributed collector (`train/collector_server.py`, `contributor_worker.py`, `verify_shard.py`):** Token-authenticated `/job`, `/eval` (auto-updating weights in contributors), `/seed-pack`, `/upload`, `/upload-seeds`; strict `X-Job-Meta` validation; fail-fast missing/empty `--tokens`; atomic `.tmp` writes; `approved_stats.json` separated from `state.json`.
+- **Distributed collector (`train/collector_server.py`, `contributor_worker.py`, `verify_shard.py`):** Token-authenticated `/job`, `/eval` (auto-updating weights in contributors), `/seed-pack`, `/upload`, `/upload-seeds`; `--max-jobs` / `--reset-jobs` (HTTP `410` graceful worker exit, auto-resets counter on eval SHA change); strict `X-Job-Meta` validation; fail-fast missing/empty `--tokens`; atomic `.tmp` writes; `approved_stats.json` separated from `state.json`.
 - **Training environment:** `.venv/` uses `torch 2.16.0+cu132` + `numpy 2.5.5` on an RTX 5080 (Python 3.14.10). Split validation strictly by `game_id`. `train_nnue_v6.py` and `train_nnue_v8.py` support `--topo-cache-dir` via `train/stream_trv2.py` (parallel per-file `D4`-invariant topology cache + direct-to-VRAM streaming, `< 2 GiB` host RAM peak even for `58.25M` pos; `68` files cached in `87s`, streamed in `3.1–4.0s`). `v4` accepts `--data-v2` to append `TRV2` files; `v5`–`v8` train on `TRV2` (`192` B) and support `--ft-size 256|384`, `--data-weights`, `--file-lambdas`, `--bucket-power` (`v5` also has `--warm-start-v4`). Note: `192 = 3 × 64`, so never auto-detect `TRV2` vs `TRV1` by file size modulo.
 - **Comparing new NNUE architectures / validation workflow:** bump `NNUE_VERSION` (or magic) for breaking binary layouts instead of overwriting `SNN1`–`SNN8`. Judge candidates via `train/tournament.py` at **both** equal depth and equal-time-equivalent (**prefer `--calibrate-ms 10`** over `--time-ms 10` — auto-calibrates per-contender `--nodes-a`/`--nodes-b` via `arena --bench`, runs full `20` workers with fine sharding and zero timer jitter; use `--gauntlet` vs the champion for screening and full round-robin only for top 3–4 finalists). Never judge on `val_loss` alone. `arena` isolates Player A/B via dual TT slots (`tt_set_slot(0|1)`) with `contempt=0`; keep `search.c` global default `contempt=0` so `selfplay`/`arena`/tests stay pure zero-sum.
 
@@ -68,10 +68,15 @@ make tools server local
 - **Throughput (`i8` FT + `SEARCH_DEFAULT_FLAGS`; `eg25` idle leaf / `10 ms` arena `workers=8`):**
   - Idle `eg25` leaf (matched weights): `SNN6-256` `950 ns` (`1.05M/s`), `SNN7-256` `1,004 ns`, `SNN8-256` **`966 ns`** (`head_v8` `dpbusd j4 red` `71.0 ns` vs `head_v7` `108.7 ns`, `-37.7 ns` / `1.53×`), `SNN6-384` `1,095 ns`.
   - `10 ms` arena `workers=8`: `SNN6-256` **`1.41M–1.43M nps`**, `SNN8-256` **`1.32M–1.33M nps`**, `SNN6-384` **`1.20M–1.21M nps`**, `SNN8-384` **`1.11M nps`**, HCE `14.9M–21M+ nps`.
-- **Data corpus (`71,473,841` pos across `416,201` kept games; `58,245,938` `TRV2` pos):**
+- **Data corpus (`96,742,275` pos across `508,023` kept games; `83,514,372` `TRV2` pos):**
   - `TRV1` (`gen0..gen6`, `13,227,903` pos); `TRV2` `gen7` (`5.14M`, `v4_l40_e14`); `gen8` (`6.29M`, `v5_384_ws_l55`); `gen9` (`8.30M`, `v6_384_g8_l55`); `gen10` (`9.44M`, `v6_256_g9_l55`).
   - `TRV2` `gen11` (`data/gen11_approved/`, `54` shards, `29,080,052` pos, `106,008` games, `5.3G`, `nnue_v6_384_g10_l55.bin`, `d=6`, `depth_hi=8` at `len>=30`, `open_noise_turns=2`, `open_eps=0.25`, no food boost): `med=32`, `p90=49`, `p99=62`, `max=84`, `any25: 59.1%`, `any30: 53.6%`, `any35: 44.6%`, `any40: 31.4%`, `b7 (w+b>=62): 4.74M (16.3%)`.
-- **`gen11` showdown (`gen7–gen11` `58.25M` `TRV2` pos, recency/depth weighted `gen7=0.25..gen11=1.00`, `gen11` `lambda=0.72`, `14` ep; anchored `hce = 0`):**
+  - `TRV2` `gen12` (`data/gen12_approved/`, `46` shards, `25,268,434` pos, `91,822` games, `4.6G`, `nnue_v6_256_g11w_l72.bin`, `d=6`, `depth_hi=8` at `len>=30`, `open_noise_turns=6`, `open_eps=0.30`, `mid_eps=0.0`, no food boost; `my_pc`: `21.45M`, `macie`: `3.82M`): `med=33`, `p90=48`, `p99=61`, `max=81`, `any25: 61.7%`, `any30: 55.8%`, `any35: 46.7%`, `any40: 33.8%`, `b7 (w+b>=62): 3.52M (13.9%)`.
+- **`gen12` gauntlet (`gen7–gen12` `83.51M` `TRV2` pos, recency/depth weighted `gen7=0.15..gen12=1.00`, `gen12` `lambda=0.74`, `12` ep; anchored `g11w_l72 = 0`):**
+  - `d4` (`200g/pair`, `workers=20`): `v6_256_g12w_l74` **`+12.1`** (`51.75%`), `v6_384_g12w_l74` `+10.4` (`51.50%`), `v6_256_g12s_l74` (`gen9–12` sliding) `+3.5` (`50.50%`), `v8_256_g12w_l74` `-15.5` (`47.75%`)
+  - `calibrate-ms=10` (`400g/pair`, `workers=20`): `v6_256_g12w_l74` **`+13.9`** (`52.00%`, `51W–314D–35L`, `15,709` n/mv vs `16,106`), `v6_384_g12w_l74` `+6.1` (`50.88%`), `v6_256_g12s_l74` `+6.1` (`50.88%`), `v8_256_g12w_l74` `+2.6` (`50.38%`)
+  - Fresh-seed `nodes=16000` confirmation (`400g/pair`, `--seed 77777`, `workers=20`): `v6_256_g12w_l74` vs `v6_256_g11w_l72` → `W=44 D=325 L=31` (**`51.62% ± 4.90%`**, **`+11.3 Elo`**; **`1,000g` combined `d4+cal10+16k`: `139W–758D–103L` = `51.80%`, `+12.5 Elo`**); vs `v6_256_g12s_l74` → `W=33 D=337 L=30` (`50.38%`, `+2.6 Elo`).
+- **`gen11` showdown & finals (`gen7–gen11` `58.25M` `TRV2` pos; anchored `hce = 0` / `g10_l55 = 0`):**
   - `d4` (`200g/pair`, `workers=20`): `v6_256_g11w_l72` **`+201.0`** (`55.54%`), `v8_256_g11w_l72` `+197.4` (`54.96%`), `v8_384_g11w_l72` `+195.2` (`54.61%`), `v6_384_g11w_l72` `+195.0` (`54.57%`), `v6_384_g11all_w` (`10` ep, `l60`) `+194.7` (`54.54%`), `v6_384_g10_l55` `+173.1` (`51.07%`), `v6_384_g11p_l70` `+164.4`, `hce` `+0.0`
   - `3ms` (`120g/pair`, `workers=8`): `v6_384_g11w_l72` **`+176.3`** (`54.70%`, `987k nps`), `v6_384_g11all_w` `+173.7` (`54.29%`), `v8_256_g11w_l72` `+172.6` (`54.11%`, `1.09M nps`), `v6_256_g11w_l72` `+172.2` (`54.05%`, `1.18M nps`), `v8_384_g11w_l72` `+166.3`, `v6_384_g11p_l70` `+163.7`, `v6_384_g10_l55` `+144.5`, `hce` `+0.0`
 - **Equal-time `gen11` finals (`time_ms=10`, `depth=20`, `400` mirrored games/pair, `workers=8`, anchored `g10_l55 = 0.0`):**
