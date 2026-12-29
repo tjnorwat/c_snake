@@ -1009,6 +1009,7 @@ def main() -> None:
     ap.add_argument("--lambda-eval", type=float, default=0.55)
     ap.add_argument("--bucket-power", type=float, default=0.10)
     ap.add_argument("--val-frac", type=float, default=0.05)
+    ap.add_argument("--topo-cache-dir", type=Path, default=None, help="Per-file topology cache dir (enables low-RAM streaming straight to VRAM)")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     ap.add_argument("--amp", default="auto", choices=["auto", "bf16", "fp32"])
     ap.add_argument("--nnue-check", default="./nnue-check")
@@ -1085,79 +1086,121 @@ def main() -> None:
     d_weights = args.data_weights if (args.data_weights and len(args.data_weights) == len(args.data)) else [1.0] * len(args.data)
     d_lambdas = args.file_lambdas if (args.file_lambdas and len(args.file_lambdas) == len(args.data)) else [args.lambda_eval] * len(args.data)
 
-    parts = []
-    file_wt_parts = []
-    file_lam_parts = []
-    game_offset = 0
-    for data_path, fw, fl in zip(args.data, d_weights, d_lambdas):
-        fsize = data_path.stat().st_size
-        if fsize % RECORD_V2_DTYPE.itemsize != 0:
-            raise SystemExit(f"{data_path}: size {fsize} is not a multiple of TRV2 record size 192")
-        part = np.fromfile(data_path, dtype=RECORD_V2_DTYPE)
-        if len(part) == 0:
-            continue
-        if len(args.data) > 1:
-            part = part.copy()
-            part["game_id"] = part["game_id"] + np.uint32(game_offset)
-            game_offset = int(part["game_id"].max()) + 1
-        parts.append(part)
-        file_wt_parts.append(np.full(len(part), fw, dtype=np.float64))
-        file_lam_parts.append(np.full(len(part), fl, dtype=np.float32))
-    if not parts:
-        raise RuntimeError(f"No records loaded from {args.data}")
-    recs = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    rec_fw = np.concatenate(file_wt_parts) if len(file_wt_parts) > 1 else file_wt_parts[0]
-    rec_lam = np.concatenate(file_lam_parts) if len(file_lam_parts) > 1 else file_lam_parts[0]
-
-    game_ids = np.unique(recs["game_id"])
-    rng.shuffle(game_ids)
-    n_val_games = max(1, int(len(game_ids) * args.val_frac)) if len(game_ids) > 1 else 0
-    val_ids = set(game_ids[:n_val_games].tolist())
-    is_val = np.isin(recs["game_id"], list(val_ids)) if val_ids else np.zeros(len(recs), dtype=bool)
-    train_recs = recs[~is_val]
-    train_fw = rec_fw[~is_val]
-    train_lam = rec_lam[~is_val]
-    val_recs = recs[is_val] if np.any(is_val) else recs[: min(len(recs), 4096)]
-    val_lam = rec_lam[is_val] if np.any(is_val) else rec_lam[: min(len(recs), 4096)]
-
-    print(
-        f"SNN6-{ft_size} device={device} amp={'bf16' if use_bf16 else 'fp32'} total={len(recs)} "
-        f"train={len(train_recs)} val={len(val_recs)} games={len(game_ids)} "
-        f"file_lambdas={d_lambdas} bucket_power={args.bucket_power} data_weights={d_weights}"
-    )
-
-    tp0 = time.monotonic()
-    train_topo = compute_topo_v6_chunked(train_recs)
-    val_topo = compute_topo_v6_chunked(val_recs)
-    print(f"  precomputed D4-invariant v6 topology in {time.monotonic() - tp0:.1f}s")
-
-    b_len_bin = np.clip((train_recs["white_len"].astype(np.int64) + train_recs["black_len"].astype(np.int64) - 6) // 8, 0, NUM_BUCKETS - 1)
-    train_bk = np.where(train_topo[17], NUM_BUCKETS + b_len_bin, b_len_bin)
-    bk_counts = np.bincount(train_bk, minlength=V6_NUM_BUCKETS)
-    sample_w = train_fw.copy()
-    if args.bucket_power > 0.0:
-        w_bk = np.where(bk_counts > 0, bk_counts.astype(np.float64) ** (-args.bucket_power), 0.0)
-        sample_w *= w_bk[train_bk]
-    use_weighted = (args.bucket_power > 0.0) or (not np.all(train_fw == train_fw[0]))
-    sample_probs = sample_w / sample_w.sum() if use_weighted else None
-    print("  train 16-bucket counts (conn 0..7, sep 8..15):", bk_counts.tolist())
-
     use_gpu_enc = device.type == "cuda"
     train_gpu = val_gpu = gpu_enc = sample_cdf = train_lam_t = val_lam_t = None
-    if use_gpu_enc:
-        tg0 = time.monotonic()
-        train_gpu = make_v6_gpu_dataset(train_recs, train_topo, device, torch)
-        val_gpu = make_v6_gpu_dataset(val_recs, val_topo, device, torch)
-        train_lam_t = torch.from_numpy(train_lam).to(device)
-        val_lam_t = torch.from_numpy(val_lam).to(device)
-        gpu_enc = V6GpuEncoder(device, torch)
-        if sample_probs is not None:
-            sample_cdf = torch.cumsum(torch.from_numpy(sample_probs).to(device), dim=0)
-            sample_cdf[-1] = 1.0
-        print(
-            f"  uploaded packed dataset to VRAM ({train_gpu['vram_mb'] + val_gpu['vram_mb']:.1f} MiB) "
-            f"in {time.monotonic() - tg0:.2f}s"
+    train_recs = val_recs = train_topo = val_topo = train_lam = val_lam = sample_probs = None
+
+    if use_gpu_enc and args.topo_cache_dir is not None:
+        from stream_trv2 import stream_load_trv2_gpu
+        st = stream_load_trv2_gpu(
+            args.data, d_weights, d_lambdas, args.seed, args.val_frac,
+            compute_topo_v6_vec, _TOPO_INT_COUNT, 1, args.topo_cache_dir, device, torch,
         )
+        train_gpu = st["train_gpu"]
+        val_gpu = st["val_gpu"]
+        train_lam_t = st["train_lam_t"]
+        val_lam_t = st["val_lam_t"]
+        n_train = st["n_train"]
+        n_val = st["n_val"]
+        print(
+            f"SNN6-{ft_size} device={device} amp={'bf16' if use_bf16 else 'fp32'} total={st['total']} "
+            f"train={n_train} val={n_val} games={st['n_games']} "
+            f"file_lambdas={d_lambdas} bucket_power={args.bucket_power} data_weights={d_weights}"
+        )
+        b_len_bin_t = ((train_gpu["w_len"].to(torch.int64) + train_gpu["b_len"].to(torch.int64) - 6) // 8).clamp(0, NUM_BUCKETS - 1)
+        train_bk_t = torch.where(train_gpu["topo"][17], NUM_BUCKETS + b_len_bin_t, b_len_bin_t)
+        bk_counts_t = torch.bincount(train_bk_t, minlength=V6_NUM_BUCKETS)
+        print("  train 16-bucket counts (conn 0..7, sep 8..15):", bk_counts_t.tolist())
+        train_fw_t = st["train_fw_t"]
+        sample_w_t = train_fw_t.clone()
+        if args.bucket_power > 0.0:
+            bk_f = bk_counts_t.to(torch.float64)
+            w_bk_t = torch.where(bk_counts_t > 0, bk_f.pow(-args.bucket_power), torch.zeros_like(bk_f))
+            sample_w_t *= w_bk_t[train_bk_t]
+        use_weighted = (args.bucket_power > 0.0) or (len(set(d_weights)) > 1)
+        if use_weighted:
+            probs_t = sample_w_t / sample_w_t.sum()
+            sample_cdf = torch.cumsum(probs_t, dim=0)
+            sample_cdf[-1] = 1.0
+        del b_len_bin_t, train_bk_t, sample_w_t, train_fw_t
+        gpu_enc = V6GpuEncoder(device, torch)
+    else:
+        parts = []
+        file_wt_parts = []
+        file_lam_parts = []
+        game_offset = 0
+        for data_path, fw, fl in zip(args.data, d_weights, d_lambdas):
+            fsize = data_path.stat().st_size
+            if fsize % RECORD_V2_DTYPE.itemsize != 0:
+                raise SystemExit(f"{data_path}: size {fsize} is not a multiple of TRV2 record size 192")
+            part = np.fromfile(data_path, dtype=RECORD_V2_DTYPE)
+            if len(part) == 0:
+                continue
+            if len(args.data) > 1:
+                part = part.copy()
+                part["game_id"] = part["game_id"] + np.uint32(game_offset)
+                game_offset = int(part["game_id"].max()) + 1
+            parts.append(part)
+            file_wt_parts.append(np.full(len(part), fw, dtype=np.float64))
+            file_lam_parts.append(np.full(len(part), fl, dtype=np.float32))
+        if not parts:
+            raise RuntimeError(f"No records loaded from {args.data}")
+        recs = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        del parts
+        rec_fw = np.concatenate(file_wt_parts) if len(file_wt_parts) > 1 else file_wt_parts[0]
+        rec_lam = np.concatenate(file_lam_parts) if len(file_lam_parts) > 1 else file_lam_parts[0]
+
+        game_ids = np.unique(recs["game_id"])
+        rng.shuffle(game_ids)
+        n_val_games = max(1, int(len(game_ids) * args.val_frac)) if len(game_ids) > 1 else 0
+        val_ids = set(game_ids[:n_val_games].tolist())
+        is_val = np.isin(recs["game_id"], list(val_ids)) if val_ids else np.zeros(len(recs), dtype=bool)
+        train_recs = recs[~is_val]
+        train_fw = rec_fw[~is_val]
+        train_lam = rec_lam[~is_val]
+        val_recs = recs[is_val] if np.any(is_val) else recs[: min(len(recs), 4096)]
+        val_lam = rec_lam[is_val] if np.any(is_val) else rec_lam[: min(len(recs), 4096)]
+        n_train = len(train_recs)
+        n_val = len(val_recs)
+        n_total = len(recs)
+        del recs
+
+        print(
+            f"SNN6-{ft_size} device={device} amp={'bf16' if use_bf16 else 'fp32'} total={n_total} "
+            f"train={n_train} val={n_val} games={len(game_ids)} "
+            f"file_lambdas={d_lambdas} bucket_power={args.bucket_power} data_weights={d_weights}"
+        )
+
+        tp0 = time.monotonic()
+        train_topo = compute_topo_v6_chunked(train_recs)
+        val_topo = compute_topo_v6_chunked(val_recs)
+        print(f"  precomputed D4-invariant v6 topology in {time.monotonic() - tp0:.1f}s")
+
+        b_len_bin = np.clip((train_recs["white_len"].astype(np.int64) + train_recs["black_len"].astype(np.int64) - 6) // 8, 0, NUM_BUCKETS - 1)
+        train_bk = np.where(train_topo[17], NUM_BUCKETS + b_len_bin, b_len_bin)
+        bk_counts = np.bincount(train_bk, minlength=V6_NUM_BUCKETS)
+        sample_w = train_fw.copy()
+        if args.bucket_power > 0.0:
+            w_bk = np.where(bk_counts > 0, bk_counts.astype(np.float64) ** (-args.bucket_power), 0.0)
+            sample_w *= w_bk[train_bk]
+        use_weighted = (args.bucket_power > 0.0) or (not np.all(train_fw == train_fw[0]))
+        sample_probs = sample_w / sample_w.sum() if use_weighted else None
+        print("  train 16-bucket counts (conn 0..7, sep 8..15):", bk_counts.tolist())
+
+        if use_gpu_enc:
+            tg0 = time.monotonic()
+            train_gpu = make_v6_gpu_dataset(train_recs, train_topo, device, torch)
+            val_gpu = make_v6_gpu_dataset(val_recs, val_topo, device, torch)
+            train_lam_t = torch.from_numpy(train_lam).to(device)
+            val_lam_t = torch.from_numpy(val_lam).to(device)
+            gpu_enc = V6GpuEncoder(device, torch)
+            if sample_probs is not None:
+                sample_cdf = torch.cumsum(torch.from_numpy(sample_probs).to(device), dim=0)
+                sample_cdf[-1] = 1.0
+            print(
+                f"  uploaded packed dataset to VRAM ({train_gpu['vram_mb'] + val_gpu['vram_mb']:.1f} MiB) "
+                f"in {time.monotonic() - tg0:.2f}s"
+            )
 
     model = SnakeNNUEv6().to(device)
     if args.init_pt is not None:
@@ -1172,8 +1215,6 @@ def main() -> None:
     best_epoch = 0
     best_state: dict[str, torch.Tensor] | None = None
     t0 = time.monotonic()
-    n_train = len(train_recs)
-    n_val = len(val_recs)
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -1315,8 +1356,8 @@ def main() -> None:
     print(f"exported {args.out_bin} ({args.out_bin.stat().st_size} bytes)")
 
     first_data = args.data[0]
-    first_recs = np.fromfile(first_data, dtype=RECORD_V2_DTYPE)
-    verify_c_parity_v6(args.nnue_check, args.out_bin, first_data, q, first_recs, ft_size, min(512, len(first_recs)))
+    first_recs = np.fromfile(first_data, dtype=RECORD_V2_DTYPE, count=512)
+    verify_c_parity_v6(args.nnue_check, args.out_bin, first_data, q, first_recs, ft_size, len(first_recs))
 
 
 if __name__ == "__main__":

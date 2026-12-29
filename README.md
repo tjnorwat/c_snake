@@ -30,16 +30,16 @@ Run the collector and verifier on the host machine using `.venv/bin/python` (the
    .venv/bin/python -u train/collector_server.py \
      --host 0.0.0.0 \
      --port 8780 \
-     --nnue data/nnue_v6_384_g10_l55.bin \
+     --nnue data/nnue_v6_256_g11w_l72.bin \
      --tokens tokens.json \
      --job-games 200 \
      --depth 4
    ```
-   For production data collection, switch to your target settings (e.g. `--job-games 2000 --depth 6`, and optionally `--seed-pack data/your_seeds.bin`).
+   For production data collection, switch to your target settings (e.g. `--job-games 2000 --depth 6 --depth-hi 8 --depth-hi-len 30`, and optionally `--seed-pack data/your_seeds.bin`).
 3. Verify and promote quarantined uploads:
    ```bash
    .venv/bin/python train/verify_shard.py \
-     --nnue data/nnue_v6_384_g10_l55.bin \
+     --nnue data/nnue_v6_256_g11w_l72.bin \
      --promote
    ```
    If the collector was configured with `--seed-pack`, pass the same `--seed-pack` path to `verify_shard.py`.
@@ -68,16 +68,16 @@ Once enough shards accumulate in `collector_data/approved/` (aim for several mil
      --bucket-power 0.15 \
      --amp bf16
    ```
-   The trainer automatically runs `./nnue-check` parity at the end. (To warm-start instead of training fresh, add `--init-pt data/nnue_v6_384_g10_l55.pt` with a lower `--lr`, e.g. `1e-4`. For mixed-depth datasets, `--data-weights` and `--file-lambdas` can be passed in the same order as `--data`.)
+   The trainer automatically runs `./nnue-check` parity at the end. (Pass `--topo-cache-dir data/.topo_cache_v6` to stream large corpora straight to VRAM in low RAM. To warm-start instead of training fresh, add `--init-pt data/nnue_v6_256_g11w_l72.pt` with a lower `--lr`, e.g. `1e-4`. For mixed-depth datasets, pass `--data-weights` and `--file-lambdas` in the same order as `--data`.)
 
 2. **Benchmark at both equal depth and equal time** (never promote on `val_loss` alone):
    ```bash
    .venv/bin/python -u train/tournament.py \
-     data/nnue_v6_384_g11_l55.bin data/nnue_v6_384_g10_l55.bin \
+     data/nnue_v6_256_g12w_l72.bin data/nnue_v6_256_g11w_l72.bin \
      --games 200 --depth 4 --workers 20
 
    .venv/bin/python -u train/tournament.py \
-     data/nnue_v6_384_g11_l55.bin data/nnue_v6_384_g10_l55.bin \
+     data/nnue_v6_256_g12w_l72.bin data/nnue_v6_256_g11w_l72.bin \
      --games 400 --depth 20 --time-ms 10 --workers 8
    ```
 
@@ -105,7 +105,7 @@ Example: `gen10_v6s_eg25_d6_5000_v2.bin`
 
 ### Model weights — `nnue_<arch>[_<ft>]_g<N>_<tag>.{bin,pt}`
 
-Example: `nnue_v6_384_g10_l55.bin` (`.bin` = quantized C engine weights; `.pt` = PyTorch checkpoint)
+Example: `nnue_v6_256_g11w_l72.bin` (`.bin` = quantized C engine weights; `.pt` = PyTorch checkpoint)
 
 | Token | Meaning |
 | --- | --- |
