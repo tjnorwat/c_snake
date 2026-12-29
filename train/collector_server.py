@@ -61,7 +61,12 @@ class CollectorState:
         self.eval_path: Path = args.nnue
         self.eval_sha256 = sha256_file(args.nnue)
         self.seed_pack: Path | None = args.seed_pack if (args.seed_pack and args.seed_pack.is_file()) else None
-        self.seed_pack_sha256 = sha256_file(self.seed_pack) if self.seed_pack else ""
+        if args.seed_pack is not None and self.seed_pack is None:
+            raise SystemExit(f"--seed-pack file not found: {args.seed_pack}")
+        self.seed_pack_bytes: bytes | None = self.seed_pack.read_bytes() if self.seed_pack else None
+        self.seed_pack_sha256 = (
+            hashlib.sha256(self.seed_pack_bytes).hexdigest() if self.seed_pack_bytes is not None else ""
+        )
         self.job_games = args.job_games
         self.depth = args.depth
         self.depth_hi = args.depth_hi
@@ -76,14 +81,23 @@ class CollectorState:
         self.food_boost_until_len = args.food_boost_until_len
         self.record_min_len = args.record_min_len
         self.tokens: dict[str, str] = {}
-        if args.tokens and args.tokens.is_file():
+        if args.tokens is not None:
+            if not args.tokens.is_file():
+                raise SystemExit(f"--tokens file not found: {args.tokens}")
             raw = json.loads(args.tokens.read_text(encoding="utf-8"))
-            self.tokens = {str(k): safe_name(str(v)) for k, v in raw.items()}
+            if not isinstance(raw, dict) or not raw:
+                raise SystemExit(f"--tokens file must be a non-empty JSON object: {args.tokens}")
+            for k, v in raw.items():
+                ks = str(k)
+                if not ks:
+                    raise SystemExit(f"--tokens file contains an empty token key: {args.tokens}")
+                self.tokens[ks] = safe_name(str(v))
 
         self.quarantine_dir = self.data_dir / "quarantine"
         self.quarantine_seeds_dir = self.data_dir / "quarantine_seeds"
         self.approved_dir = self.data_dir / "approved"
         self.state_file = self.data_dir / "state.json"
+        self.approved_stats_file = self.data_dir / "approved_stats.json"
         for d in (self.quarantine_dir, self.quarantine_seeds_dir, self.approved_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -92,13 +106,20 @@ class CollectorState:
             self.next_seed = int(st.get("next_seed", args.seed_start))
             self.next_game_offset = int(st.get("next_game_offset", 0))
             self.quarantined_shards = int(st.get("quarantined_shards", 0))
-            self.approved_positions = int(st.get("approved_positions", 0))
         else:
             self.next_seed = args.seed_start
             self.next_game_offset = 0
             self.quarantined_shards = 0
-            self.approved_positions = 0
             self._save_locked()
+
+    def _read_approved_positions(self) -> int:
+        if not self.approved_stats_file.is_file():
+            return 0
+        try:
+            st = json.loads(self.approved_stats_file.read_text(encoding="utf-8"))
+            return int(st.get("approved_positions", 0))
+        except Exception:
+            return 0
 
     def _save_locked(self) -> None:
         tmp = self.state_file.with_suffix(".tmp")
@@ -108,13 +129,42 @@ class CollectorState:
                     "next_seed": self.next_seed,
                     "next_game_offset": self.next_game_offset,
                     "quarantined_shards": self.quarantined_shards,
-                    "approved_positions": self.approved_positions,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
         tmp.replace(self.state_file)
+
+    def validate_job_meta(self, job_meta: object) -> tuple[bool, str]:
+        if not isinstance(job_meta, dict):
+            return False, "X-Job-Meta must be a JSON object"
+        expected_exact = {
+            "depth": self.depth,
+            "depth_hi": self.depth_hi,
+            "depth_hi_len": self.depth_hi_len,
+            "nodes": self.node_limit,
+            "max_turns": self.max_turns,
+            "open_noise_turns": self.open_noise_turns,
+            "open_eps": self.open_eps,
+            "mid_eps": self.mid_eps,
+            "food_boost_chance": self.food_boost_chance,
+            "food_boost_min": self.food_boost_min,
+            "food_boost_until_len": self.food_boost_until_len,
+            "record_min_len": self.record_min_len,
+            "has_seed_pack": self.seed_pack is not None,
+            "seed_pack_sha256": self.seed_pack_sha256,
+        }
+        for key, want in expected_exact.items():
+            if key not in job_meta or job_meta[key] != want:
+                return False, f"X-Job-Meta mismatch for {key}: got {job_meta.get(key)!r}, expected {want!r}"
+        seed = job_meta.get("seed")
+        games = job_meta.get("games")
+        if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+            return False, "X-Job-Meta missing valid non-negative integer seed"
+        if not isinstance(games, int) or isinstance(games, bool) or games < 1:
+            return False, "X-Job-Meta missing valid positive integer games"
+        return True, "ok"
 
     def resolve_contributor(self, token: str) -> str | None:
         if not self.tokens:
@@ -155,12 +205,14 @@ class CollectorState:
                 "has_seed_pack": self.seed_pack is not None,
                 "seed_pack_sha256": self.seed_pack_sha256,
                 "quarantined_shards": self.quarantined_shards,
-                "approved_positions": self.approved_positions,
+                "approved_positions": self._read_approved_positions(),
             }
 
 
 def make_handler(state: CollectorState):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 60
+
         def _send_json(self, code: int, obj: dict) -> None:
             raw = json.dumps(obj).encode("utf-8")
             self.send_response(code)
@@ -170,7 +222,8 @@ def make_handler(state: CollectorState):
             self.wfile.write(raw)
 
         def log_message(self, fmt: str, *args) -> None:
-            print(f"[collector] {self.client_address[0]} {fmt % args}", flush=True)
+            ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0]
+            print(f"[collector] {ip} {fmt % args}", flush=True)
 
         def do_GET(self) -> None:
             if self.path == "/status":
@@ -184,10 +237,14 @@ def make_handler(state: CollectorState):
                 self._send_json(200, state.job_spec(assign=True))
                 return
             if self.path == "/seed-pack":
-                if state.seed_pack is None or not state.seed_pack.is_file():
+                token = self.headers.get("X-Contributor-Token", "")
+                if state.resolve_contributor(token) is None:
+                    self._send_json(403, {"error": "invalid contributor token"})
+                    return
+                if state.seed_pack_bytes is None:
                     self._send_json(404, {"error": "no seed pack configured"})
                     return
-                data = state.seed_pack.read_bytes()
+                data = state.seed_pack_bytes
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("X-Seed-Pack-Sha256", state.seed_pack_sha256)
@@ -248,13 +305,20 @@ def make_handler(state: CollectorState):
                 except json.JSONDecodeError:
                     self._send_json(400, {"error": "invalid X-Job-Meta JSON"})
                     return
+                ok_meta, msg_meta = state.validate_job_meta(job_meta)
+                if not ok_meta:
+                    self._send_json(422, {"error": msg_meta})
+                    return
 
                 out_dir = state.quarantine_dir / contributor
                 out_dir.mkdir(parents=True, exist_ok=True)
                 shard_id = f"{int(time.time())}_{got_sha[:12]}"
                 bin_path = out_dir / f"{shard_id}.bin"
                 meta_path = out_dir / f"{shard_id}.meta.json"
-                bin_path.write_bytes(raw)
+                bin_tmp = out_dir / f".{shard_id}.bin.tmp"
+                meta_tmp = out_dir / f".{shard_id}.meta.json.tmp"
+                bin_tmp.write_bytes(raw)
+                bin_tmp.replace(bin_path)
                 meta = {
                     "shard_id": shard_id,
                     "contributor": contributor,
@@ -265,7 +329,8 @@ def make_handler(state: CollectorState):
                     "positions": len(raw) // RECORD_V2_SIZE,
                     "job": job_meta,
                 }
-                meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                meta_tmp.replace(meta_path)
                 with state.lock:
                     state.quarantined_shards += 1
                     state._save_locked()
@@ -289,7 +354,9 @@ def make_handler(state: CollectorState):
             out_dir = state.quarantine_seeds_dir / contributor
             out_dir.mkdir(parents=True, exist_ok=True)
             seed_id = f"{int(time.time())}_{got_sha[:12]}"
-            (out_dir / f"{seed_id}.bin").write_bytes(raw)
+            seed_tmp = out_dir / f".{seed_id}.bin.tmp"
+            seed_tmp.write_bytes(raw)
+            seed_tmp.replace(out_dir / f"{seed_id}.bin")
             self._send_json(201, {"status": "quarantined_seeds", "seed_id": seed_id, "seeds": len(raw) // SEED_SIZE})
 
     return Handler
@@ -320,6 +387,8 @@ def main() -> None:
     args = ap.parse_args()
 
     state = CollectorState(args)
+    if not state.tokens:
+        print("WARNING: no --tokens file provided; running in open-quarantine mode", flush=True)
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
         f"collector listening on http://{args.host}:{args.port} "

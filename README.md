@@ -44,6 +44,48 @@ Run the collector and verifier on the host machine using `.venv/bin/python` (the
    ```
    If the collector was configured with `--seed-pack`, pass the same `--seed-pack` path to `verify_shard.py`.
 
+## Host Training & Promotion Loop
+
+Once enough shards accumulate in `collector_data/approved/` (aim for several million new positions so the signal clearly moves past the existing `29.17M` `TRV2` corpus):
+
+1. **Train the next generation** — pass `collector_data/approved/*.bin` directly as separate inputs (do **not** `cat` them together; each shard starts at `game_id=0`, and separate inputs let the trainer offset `game_id` per file for leak-free train/val splits):
+   ```bash
+   .venv/bin/python -u train/train_nnue_v6.py \
+     --data \
+       data/gen7_*.bin \
+       data/gen8_*.bin \
+       data/gen9_*.bin \
+       data/gen10_*.bin \
+       collector_data/approved/*.bin \
+     --ft-size 384 \
+     --out-bin data/nnue_v6_384_g11_l55.bin \
+     --out-pt data/nnue_v6_384_g11_l55.pt \
+     --epochs 14 \
+     --batch-size 16384 \
+     --lr 3.5e-4 \
+     --weight-decay 5e-3 \
+     --lambda-eval 0.55 \
+     --bucket-power 0.15 \
+     --amp bf16
+   ```
+   The trainer automatically runs `./nnue-check` parity at the end. (To warm-start instead of training fresh, add `--init-pt data/nnue_v6_384_g10_l55.pt` with a lower `--lr`, e.g. `1e-4`. For mixed-depth datasets, `--data-weights` and `--file-lambdas` can be passed in the same order as `--data`.)
+
+2. **Benchmark at both equal depth and equal time** (never promote on `val_loss` alone):
+   ```bash
+   .venv/bin/python -u train/tournament.py \
+     data/nnue_v6_384_g11_l55.bin data/nnue_v6_384_g10_l55.bin \
+     --games 200 --depth 4 --workers 20
+
+   .venv/bin/python -u train/tournament.py \
+     data/nnue_v6_384_g11_l55.bin data/nnue_v6_384_g10_l55.bin \
+     --games 400 --depth 20 --time-ms 10 --workers 8
+   ```
+
+3. **Promote if stronger:**
+   - Move used `collector_data/approved/*` files into an archive folder (e.g. `data/gen11_approved/` — keep separate instead of `cat`-ing).
+   - Publish a new GitHub Release (e.g. `nnue-g11`) with the new `.bin` and its SHA-256 (`sha256sum data/nnue_v6_384_g11_l55.bin`).
+   - Restart `collector_server.py` (and the live `snake` server) pointing at the new `--nnue` file; contributors download the new release asset and resume.
+
 ## `.bin` File Naming Conventions
 
 Both self-play data shards and exported NNUE weights live in `data/` (gitignored).

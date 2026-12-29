@@ -125,7 +125,14 @@ def main() -> None:
             print(f"FAIL {bp}: {msg}")
             failed += 1
             continue
-        ok_r, msg_r = spot_check_shard(args.bin, args.nnue, args.seed_pack, recs, meta["job"], game_idx=0)
+        if not isinstance(meta.get("job"), dict):
+            print(f"FAIL {bp}: invalid job metadata")
+            failed += 1
+            continue
+        try:
+            ok_r, msg_r = spot_check_shard(args.bin, args.nnue, args.seed_pack, recs, meta["job"], game_idx=0)
+        except Exception as exc:
+            ok_r, msg_r = False, f"replay error: {exc}"
         if not ok_r:
             print(f"FAIL {bp}: {msg_r}")
             failed += 1
@@ -138,11 +145,17 @@ def main() -> None:
             dst_m = adir / f"{meta['contributor']}_{mp.name}"
             shutil.move(str(bp), str(dst_b))
             shutil.move(str(mp), str(dst_m))
-            st_file = args.data_dir / "state.json"
-            if st_file.is_file():
-                st = json.loads(st_file.read_text(encoding="utf-8"))
-                st["approved_positions"] = int(st.get("approved_positions", 0)) + len(recs)
-                st_file.write_text(json.dumps(st, indent=2), encoding="utf-8")
+            # Track approved totals in a file owned solely by verify_shard.py to avoid racing state.json.
+            stats_file = args.data_dir / "approved_stats.json"
+            approved_pos = 0
+            if stats_file.is_file():
+                try:
+                    approved_pos = int(json.loads(stats_file.read_text(encoding="utf-8")).get("approved_positions", 0))
+                except Exception:
+                    approved_pos = 0
+            stats_tmp = stats_file.with_suffix(".tmp")
+            stats_tmp.write_text(json.dumps({"approved_positions": approved_pos + len(recs)}, indent=2), encoding="utf-8")
+            stats_tmp.replace(stats_file)
 
     print(f"summary: {passed} passed, {failed} failed")
 
