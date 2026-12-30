@@ -8,7 +8,7 @@ Thank you for helping train the **Battlesnake Duels NNUE** engine! This guide ex
 
 Training a stronger network runs in generations:
 
-1. **Self-play generation (CPU-bound — this is where you help):** The current best NNUE plays thousands of Battlesnake Duels against itself (including boosted and seeded long endgames reaching 30–40+ length).
+1. **Self-play & cross-play generation (CPU-bound — this is where you help):** The current best NNUE plays thousands of Battlesnake Duels against itself and pooled previous checkpoints (including seeded long endgames reaching 30–40+ length).
 2. **Position capture:** Each played game writes compact 192-byte `TRV2` records containing the board state, tail-vacate countdowns, search score, and final game outcome.
 3. **Training & promotion (host GPU):** The host trains the next NNUE generation on the combined corpus and only promotes it if it beats the previous model at both equal depth and equal time.
 
@@ -16,11 +16,11 @@ GPU training is already fast; **generating high-depth self-play games (`depth 6+
 
 ## What Runs on Your PC (and Safety)
 
-- **Only what's needed:** the compiled `./selfplay` C binary, `train/contributor_worker.py`, `train/run_selfplay.py`, and a single small NNUE weights file (1.3 MB for `SNN6-384`, or 476 KB for `SNN8-256`).
+- **Only what's needed:** the compiled `./selfplay` C binary, `train/contributor_worker.py`, `train/run_selfplay.py`, and small NNUE weights files cached automatically in `data/` (e.g. `859 KB` for `SNN6-256`, `1.2 MB` for `SNN6-384`, `551 KB` for `SNN9-256`, `642 KB` for `SN10-256`, or `476 KB` for `SNN8-256`).
 - **No heavy dependencies:** contributor scripts use **only the Python 3 standard library** — no PyTorch, no NumPy, no `.venv`, and no `cjson`.
-- **Low RAM footprint:** single-threaded `selfplay` workers use a 16 MB transposition table each.
+- **Low RAM footprint:** single-threaded `selfplay` workers use a `16 MB` transposition table each (`32 MB` total with dual TT slots during cross-play).
 - **No arbitrary code execution:** your worker only pulls numeric job parameters (and optionally a validated `BSLD` endgame seed pack) and uploads gzipped `TRV2` game data.
-- **Bit-exact cross-CPU verification:** AVX-512, AVX2, and scalar builds produce **identical** `TRV2` shards (same SHA-256). The host verifies uploads by checking your token, file/eval SHA-256, structural bounds, and deterministically replaying `game_id=0` before promoting anything into training.
+- **Bit-exact cross-CPU verification:** AVX-512, AVX2, and scalar builds produce **identical** `TRV2` shards (same SHA-256). The host verifies uploads by checking your token, file/eval SHA-256, structural bounds, and deterministically replaying `game_id=0` (or `game_id=0..1` for cross-play shards when worker 0 ran `>= 2` games) before promoting anything into training.
 
 ## Prerequisites
 
@@ -58,7 +58,7 @@ You do **not** need to run `make server`, `make test`, or install `cjson` to con
 
 ### 3. Get the Active NNUE Weights File (Automatic)
 
-The contributor worker automatically downloads the active `.bin` weights from the collector's `/eval` endpoint (cached in `data/` and SHA-256 verified), and seamlessly fetches new weights whenever the host advances to a new generation.
+The contributor worker automatically downloads the active `.bin` weights from the collector's `/eval` endpoint (and any pooled cross-play opponent weights from `/eval/<sha256>`), caching them in `data/` with SHA-256 verification and seamlessly fetching updates whenever the host advances to a new generation.
 
 If you prefer to download manually (or pass `--no-auto-update`), grab the active `.bin` from the GitHub Release (`https://github.com/tjnorwat/c_snake/releases/tag/nnue-g12`) into `data/` and verify its SHA-256 against `curl https://<HOST>/collector/status`.
 
@@ -100,16 +100,17 @@ python3 train/contributor_worker.py \
 Key flags:
 - `--workers N`: parallel `./selfplay` processes (defaults to half your CPU threads).
 - `--games N`: override the server's default job size (`0` uses the server spec).
-- `--jobs 0`: loop continuously until stopped with `Ctrl+C`.
+- `--jobs 0`: loop continuously until the collector reaches `--max-jobs` (HTTP `410`, graceful exit) or you stop it with `Ctrl+C`.
 - `--nnue PATH` / `--eval-dir DIR` / `--no-auto-update`: optional overrides for local weights caching.
 
 ## How a Job Flows
 
 1. Worker calls `GET /job` with `X-Contributor-Token` and checks its local weights against `eval_sha256` (auto-downloading `GET /eval` and verifying SHA-256 if missing or outdated).
-2. If the collector is serving an endgame seed pack, the worker downloads `GET /seed-pack` automatically and verifies its SHA-256.
-3. Worker runs `train/run_selfplay.py` → `./selfplay`, compresses the resulting `TRV2` shard with gzip, and uploads it to `POST /upload`.
-4. Collector saves the shard under `collector_data/quarantine/<name>/` (never directly into training).
-5. Host runs `train/verify_shard.py --promote`, which re-checks SHA-256, structural bounds, and deterministically replays `game_id=0` before moving the shard into `collector_data/approved/`.
+2. If the job specifies a cross-play opponent (`eval_b_sha256`), the worker downloads and caches it from `GET /eval/<sha256>` (SHA-256 verified) and passes `--nnue-b` to `selfplay`.
+3. If the job sets `has_seed_pack: true` (e.g. when `--seed-pack-pct` is configured), the worker downloads `GET /seed-pack` into a temp directory for that job and verifies its SHA-256.
+4. Worker runs `train/run_selfplay.py` → `./selfplay`, compresses the resulting `TRV2` shard with gzip, and uploads it to `POST /upload`.
+5. Collector saves the shard under `collector_data/quarantine/<name>/` (never directly into training).
+6. Host runs `train/verify_shard.py --promote`, which re-checks SHA-256, structural bounds, and deterministically replays `game_id=0` (or `game_id=0..1` for cross-play shards when worker 0 ran `>= 2` games) before moving the shard into `collector_data/approved/`.
 
 ## Security Note
 
