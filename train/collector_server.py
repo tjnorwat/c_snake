@@ -152,9 +152,11 @@ class CollectorState:
             self.quarantined_shards = int(st.get("quarantined_shards", 0))
             self.wave_eval_sha256 = str(st.get("wave_eval_sha256", ""))
             self.wave_jobs_assigned = int(st.get("wave_jobs_assigned", 0))
+            self.wave_jobs_completed = int(st.get("wave_jobs_completed", self.wave_jobs_assigned))
             if args.reset_jobs or self.wave_eval_sha256 != self.wave_sig_sha256:
                 self.wave_eval_sha256 = self.wave_sig_sha256
                 self.wave_jobs_assigned = 0
+                self.wave_jobs_completed = 0
                 self._save_locked()
         else:
             self.next_seed = args.seed_start
@@ -162,6 +164,7 @@ class CollectorState:
             self.quarantined_shards = 0
             self.wave_eval_sha256 = self.wave_sig_sha256
             self.wave_jobs_assigned = 0
+            self.wave_jobs_completed = 0
             self._save_locked()
 
     def _read_approved_positions(self) -> int:
@@ -183,6 +186,7 @@ class CollectorState:
                     "quarantined_shards": self.quarantined_shards,
                     "wave_eval_sha256": self.wave_eval_sha256,
                     "wave_jobs_assigned": self.wave_jobs_assigned,
+                    "wave_jobs_completed": self.wave_jobs_completed,
                 },
                 indent=2,
             ),
@@ -267,7 +271,7 @@ class CollectorState:
 
     def job_spec(self, assign: bool) -> dict | None:
         with self.lock:
-            if assign and self.max_jobs > 0 and self.wave_jobs_assigned >= self.max_jobs:
+            if assign and self.max_jobs > 0 and self.wave_jobs_completed >= self.max_jobs:
                 return None
             job_idx = self.wave_jobs_assigned
             seed = self.next_seed
@@ -279,7 +283,7 @@ class CollectorState:
                 self.next_game_offset += self.job_games
                 self.wave_jobs_assigned += 1
                 self._save_locked()
-            remaining = max(0, self.max_jobs - self.wave_jobs_assigned) if self.max_jobs > 0 else None
+            remaining = max(0, self.max_jobs - self.wave_jobs_completed) if self.max_jobs > 0 else None
             return {
                 "eval_name": self.eval_path.name,
                 "eval_sha256": self.eval_sha256,
@@ -307,6 +311,7 @@ class CollectorState:
                 "seed_pack_pct": self.seed_pack_pct,
                 "max_jobs": self.max_jobs,
                 "jobs_assigned": self.wave_jobs_assigned,
+                "jobs_completed": self.wave_jobs_completed,
                 "jobs_remaining": remaining,
                 "quarantined_shards": self.quarantined_shards,
                 "approved_positions": self._read_approved_positions(),
@@ -340,12 +345,16 @@ def make_handler(state: CollectorState):
                     return
                 spec = state.job_spec(assign=True)
                 if spec is None:
+                    with state.lock:
+                        assigned = state.wave_jobs_assigned
+                        completed = state.wave_jobs_completed
                     self._send_json(
                         410,
                         {
                             "error": "max jobs reached",
                             "max_jobs": state.max_jobs,
-                            "jobs_assigned": state.wave_jobs_assigned,
+                            "jobs_assigned": assigned,
+                            "jobs_completed": completed,
                         },
                     )
                     return
@@ -471,8 +480,18 @@ def make_handler(state: CollectorState):
                 meta_tmp.replace(meta_path)
                 with state.lock:
                     state.quarantined_shards += 1
+                    state.wave_jobs_completed += 1
+                    jobs_completed = state.wave_jobs_completed
                     state._save_locked()
-                self._send_json(201, {"status": "quarantined", "shard_id": shard_id, "positions": meta["positions"]})
+                self._send_json(
+                    201,
+                    {
+                        "status": "quarantined",
+                        "shard_id": shard_id,
+                        "positions": meta["positions"],
+                        "jobs_completed": jobs_completed,
+                    },
+                )
                 return
 
             # /upload-seeds
@@ -511,7 +530,7 @@ def main() -> None:
     ap.add_argument("--seed-pack", type=Path, default=None, help="Optional BSLD seed pack served at /seed-pack")
     ap.add_argument("--seed-pack-pct", type=int, default=100, help="Percent of jobs using --seed-pack (0..100, default 100)")
     ap.add_argument("--job-games", type=int, default=2000)
-    ap.add_argument("--max-jobs", type=int, default=0, help="Stop assigning jobs after N jobs for current eval (0=unlimited)")
+    ap.add_argument("--max-jobs", type=int, default=0, help="Stop assigning jobs after N completed uploads for current eval (0=unlimited)")
     ap.add_argument("--reset-jobs", action="store_true", help="Reset wave job counter to 0 on startup")
     ap.add_argument("--seed-start", type=int, default=500000)
     ap.add_argument("--depth", type=int, default=6)
@@ -540,7 +559,7 @@ def main() -> None:
         f"dir={state.data_dir} seed_pack={'yes' if state.seed_pack else 'no'}"
         f"{f' ({state.seed_pack_pct}%)' if state.seed_pack else ''} "
         f"max_jobs={state.max_jobs if state.max_jobs > 0 else 'unlimited'} "
-        f"(assigned={state.wave_jobs_assigned})",
+        f"(completed={state.wave_jobs_completed}, assigned={state.wave_jobs_assigned})",
         flush=True,
     )
     try:
