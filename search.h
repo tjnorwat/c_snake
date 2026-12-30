@@ -21,11 +21,13 @@ enum search_flag : u32 {
 	SEARCH_ASP_TIGHT = 1u << 8,
 	SEARCH_MIN_BETA = 1u << 9,
 	SEARCH_ROOT_PVS = 1u << 10,
+	SEARCH_INNER_PVS = 1u << 11,
+	SEARCH_SMP_DIVERSE = 1u << 12,
 };
 
 constexpr u32 SEARCH_DEFAULT_FLAGS = SEARCH_ASPIRATION | SEARCH_TT_REUSE | SEARCH_H2H_ORDER |
 				     SEARCH_ROOT_FL_CUT | SEARCH_ASP_TIGHT | SEARCH_MIN_BETA |
-				     SEARCH_ROOT_PVS;
+				     SEARCH_ROOT_PVS | SEARCH_INNER_PVS | SEARCH_SMP_DIVERSE;
 
 struct search_result {
 	enum square best_move;

@@ -19,12 +19,13 @@ from seed_utils import RECORD_V2_DTYPE, validate_trv2_bytes
 def spot_check_shard(
     selfplay_bin: str,
     nnue_path: Path,
+    nnue_b_path: Path | None,
     seed_pack: Path | None,
     recs: np.ndarray,
     job: dict,
-    game_idx: int = 0,
+    n_check_games: int = 1,
 ) -> tuple[bool, str]:
-    """Deterministically replay game 0 of worker 0 and verify exact TRV2 byte parity."""
+    """Deterministically replay first n_check_games of worker 0 and verify exact TRV2 byte parity."""
     if job.get("has_seed_pack") and (seed_pack is None or not seed_pack.is_file()):
         return False, "shard requires --seed-pack for replay spot-check"
 
@@ -33,7 +34,7 @@ def spot_check_shard(
         cmd = [
             selfplay_bin,
             "--games",
-            "1",
+            str(n_check_games),
             "--depth",
             str(job["depth"]),
             "--depth-hi",
@@ -63,23 +64,29 @@ def spot_check_shard(
             "--seed",
             str(int(job["seed"]) + 0 * 1000003),
             "--game-offset",
-            str(game_idx),
+            "0",
             "--nnue",
             str(nnue_path),
             "--out",
             str(out_p),
         ]
+        if nnue_b_path is not None:
+            cmd.extend(["--nnue-b", str(nnue_b_path)])
         if seed_pack is not None and job.get("has_seed_pack"):
             cmd.extend(["--seed-file", str(seed_pack)])
 
         subprocess.run(cmd, check=True, capture_output=True, text=True)
         replay = np.fromfile(out_p, dtype=RECORD_V2_DTYPE)
-        got = recs[recs["game_id"] == game_idx]
-        if len(replay) != len(got):
-            return False, f"replay len mismatch for game_id={game_idx}: expected {len(replay)}, got {len(got)}"
-        if len(replay) > 0 and replay.tobytes() != got.tobytes():
-            return False, f"replay bytes mismatch for game_id={game_idx}"
-        return True, f"exact replay match ({len(replay)} records for game_id={game_idx})"
+        total_checked = 0
+        for gid in range(n_check_games):
+            exp = replay[replay["game_id"] == gid]
+            got = recs[recs["game_id"] == gid]
+            if len(exp) != len(got):
+                return False, f"replay len mismatch for game_id={gid}: expected {len(exp)}, got {len(got)}"
+            if len(exp) > 0 and exp.tobytes() != got.tobytes():
+                return False, f"replay bytes mismatch for game_id={gid}"
+            total_checked += len(exp)
+        return True, f"exact replay match ({total_checked} records across game_id 0..{n_check_games - 1})"
 
 
 def main() -> None:
@@ -87,6 +94,7 @@ def main() -> None:
     ap.add_argument("--data-dir", type=Path, default=Path("collector_data"))
     ap.add_argument("--bin", default="./selfplay")
     ap.add_argument("--nnue", type=Path, required=True)
+    ap.add_argument("--nnue-pool", type=Path, nargs="*", default=None, help="Optional opponent NNUE files for cross-play replay checks")
     ap.add_argument("--seed-pack", type=Path, default=None)
     ap.add_argument("--promote", action="store_true", help="Move verified shards into approved/")
     args = ap.parse_args()
@@ -96,6 +104,11 @@ def main() -> None:
     adir.mkdir(parents=True, exist_ok=True)
 
     eval_sha = hashlib.sha256(args.nnue.read_bytes()).hexdigest()
+    eval_by_sha: dict[str, Path] = {eval_sha: args.nnue}
+    for pp in args.nnue_pool or []:
+        if not pp.is_file():
+            raise SystemExit(f"--nnue-pool file not found: {pp}")
+        eval_by_sha[hashlib.sha256(pp.read_bytes()).hexdigest()] = pp
     meta_files = sorted(qdir.rglob("*.meta.json"))
     if not meta_files:
         print("no quarantined shards found")
@@ -129,8 +142,23 @@ def main() -> None:
             print(f"FAIL {bp}: invalid job metadata")
             failed += 1
             continue
+        opp_sha = str(meta["job"].get("eval_b_sha256", "") or "")
+        nnue_b_path: Path | None = None
+        n_check = 1
+        if opp_sha and opp_sha != eval_sha:
+            nnue_b_path = eval_by_sha.get(opp_sha)
+            if nnue_b_path is None:
+                print(f"FAIL {bp}: missing opponent eval {opp_sha[:12]}... (pass via --nnue-pool)")
+                failed += 1
+                continue
+            g_tot = max(1, int(meta["job"].get("games", 1)))
+            w_cnt = max(1, min(int(meta["job"].get("workers", 1)), g_tot))
+            w0_games = g_tot // w_cnt + (1 if (g_tot % w_cnt) else 0)
+            n_check = 2 if w0_games >= 2 else 1
         try:
-            ok_r, msg_r = spot_check_shard(args.bin, args.nnue, args.seed_pack, recs, meta["job"], game_idx=0)
+            ok_r, msg_r = spot_check_shard(
+                args.bin, args.nnue, nnue_b_path, args.seed_pack, recs, meta["job"], n_check_games=n_check
+            )
         except Exception as exc:
             ok_r, msg_r = False, f"replay error: {exc}"
         if not ok_r:

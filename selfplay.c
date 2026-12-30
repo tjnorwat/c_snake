@@ -34,6 +34,7 @@ struct selfplay_cfg {
 	double mid_eps;
 	const char *out_path;
 	const char *nnue_path;
+	const char *nnue_b_path;
 	const char *seed_file;
 	const char *save_seeds_path;
 };
@@ -70,6 +71,7 @@ static bool parse_args(int argc, char **argv, struct selfplay_cfg *cfg)
 		.mid_eps = 0.02,
 		.out_path = "data/gen0.bin",
 		.nnue_path = nullptr,
+		.nnue_b_path = nullptr,
 		.seed_file = nullptr,
 		.save_seeds_path = nullptr,
 	};
@@ -129,9 +131,11 @@ static bool parse_args(int argc, char **argv, struct selfplay_cfg *cfg)
 			cfg->out_path = argv[++i];
 		else if (strcmp(argv[i], "--nnue") == 0 && i + 1 < argc)
 			cfg->nnue_path = argv[++i];
+		else if (strcmp(argv[i], "--nnue-b") == 0 && i + 1 < argc)
+			cfg->nnue_b_path = argv[++i];
 		else {
 			fprintf(stderr,
-				"Usage: %s [--games N] [--depth D] [--out PATH] [--nnue PATH]\n"
+				"Usage: %s [--games N] [--depth D] [--out PATH] [--nnue PATH] [--nnue-b PATH]\n"
 				"          [--seed S] [--game-offset K] [--max-turns T] [--nodes N]\n"
 				"          [--open-noise-turns K] [--open-eps P] [--mid-eps P]\n"
 				"          [--food-boost-chance PCT] [--food-boost-min N]\n"
@@ -164,6 +168,7 @@ int main(int argc, char **argv)
 {
 	struct selfplay_cfg cfg;
 	struct nnue_net *net = nullptr;
+	struct nnue_net *net_b = nullptr;
 	struct train_record *buf = nullptr;
 	struct train_record_v2 *buf2 = nullptr;
 	struct seed_position *seeds_in = nullptr;
@@ -226,11 +231,23 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	if (cfg.nnue_b_path && (!cfg.nnue_path || strcmp(cfg.nnue_b_path, cfg.nnue_path) != 0)) {
+		net_b = nnue_alloc();
+		if (!net_b || !nnue_load(net_b, cfg.nnue_b_path)) {
+			fprintf(stderr, "selfplay: failed to load opponent NNUE weights from %s\n",
+				cfg.nnue_b_path);
+			free(seeds_in);
+			free(net_b);
+			free(net);
+			return 1;
+		}
+	}
 
 	fp = fopen(cfg.out_path, "wb");
 	if (!fp) {
 		fprintf(stderr, "selfplay: cannot open %s: %s\n", cfg.out_path, strerror(errno));
 		free(seeds_in);
+		free(net_b);
 		free(net);
 		return 1;
 	}
@@ -241,6 +258,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "selfplay: cannot open %s: %s\n", cfg.save_seeds_path, strerror(errno));
 			fclose(fp);
 			free(seeds_in);
+			free(net_b);
 			free(net);
 			return 1;
 		}
@@ -262,6 +280,7 @@ int main(int argc, char **argv)
 			fclose(sfp);
 		fclose(fp);
 		free(seeds_in);
+		free(net_b);
 		free(net);
 		return 1;
 	}
@@ -269,19 +288,31 @@ int main(int argc, char **argv)
 	rng.s = cfg.seed;
 	t0 = now_sec();
 
-	printf("selfplay: eval=%s games=%d depth=%d nodes=%lld out=%s seed=%llu\n",
-	       net ? cfg.nnue_path : "HCE", cfg.games, cfg.depth, (long long)cfg.node_limit, cfg.out_path,
+	printf("selfplay: eval=%s opp=%s games=%d depth=%d nodes=%lld out=%s seed=%llu\n",
+	       net ? cfg.nnue_path : "HCE", net_b ? cfg.nnue_b_path : (net ? cfg.nnue_path : "HCE"),
+	       cfg.games, cfg.depth, (long long)cfg.node_limit, cfg.out_path,
 	       (unsigned long long)cfg.seed);
 
 	for (i32 g = 0; g < cfg.games; g++) {
 		struct gamestate gs;
 		struct undo_turn u;
 		u32 game_id = cfg.game_offset + (u32)g;
+		bool cross = (net_b != nullptr);
+		bool swap_colors = cross && ((game_id & 1u) != 0);
+		const struct nnue_net *w_net = swap_colors ? net_b : net;
+		const struct nnue_net *b_net = swap_colors ? net : (cross ? net_b : net);
 		size_t n_rec = 0;
 		size_t n_saved_seeds = 0;
 		i32 last_seed_turn = -1;
 		i32 turn = 0;
 		i8 outcome = 2;
+
+		if (cross) {
+			tt_set_slot(0);
+			tt_clear();
+			tt_set_slot(1);
+			tt_clear();
+		}
 
 		if (seeds_in) {
 			const struct seed_position *sp = &seeds_in[(size_t)game_id % n_seeds_in];
@@ -295,6 +326,7 @@ int main(int argc, char **argv)
 					fclose(sfp);
 				fclose(fp);
 				free(seeds_in);
+				free(net_b);
 				free(net);
 				return 1;
 			}
@@ -311,31 +343,39 @@ int main(int argc, char **argv)
 			bool w_rand = rng_prob(&rng, eps);
 			bool b_rand = rng_prob(&rng, eps);
 			i32 w_score = 0;
+			i32 b_score = 0;
 			u64 nodes_w = 0, nodes_b = 0;
 			enum square wm, bm;
 
 			i32 cur_max_len = gs.white.length > gs.black.length ? (i32)gs.white.length : (i32)gs.black.length;
 			i32 use_depth = (cfg.depth_hi > 0 && cur_max_len >= cfg.depth_hi_len) ? cfg.depth_hi : cfg.depth;
+			if (cross)
+				tt_set_slot(0);
 			if (w_rand) {
 				wm = sim_random_legal_move(&gs, 0, &rng);
 			} else {
-				wm = sim_pick_move(&gs, 0, use_depth, net, &w_score, &nodes_w, cfg.node_limit);
+				wm = sim_pick_move(&gs, 0, use_depth, w_net, &w_score, &nodes_w, cfg.node_limit);
 			}
 
+			if (cross)
+				tt_set_slot(1);
 			if (b_rand) {
 				bm = sim_random_legal_move(&gs, 1, &rng);
 			} else {
-				bm = sim_pick_move(&gs, 1, use_depth, net, nullptr, &nodes_b, cfg.node_limit);
+				bm = sim_pick_move(&gs, 1, use_depth, b_net, &b_score, &nodes_b, cfg.node_limit);
 			}
 
 			total_nodes += nodes_w + nodes_b;
 
+			/* Label score using the primary evaluator (white's view) when alternating colors. */
+			i32 label_score = swap_colors ? -b_score : w_score;
+
 			/* Record only non-exploratory states at or above record_min_len so labels stay clean. */
 			if (!w_rand && !b_rand && cur_max_len >= cfg.record_min_len) {
 				if (cfg.format_v2)
-					sim_fill_record_v2(&buf2[n_rec++], &gs, w_score, game_id);
+					sim_fill_record_v2(&buf2[n_rec++], &gs, label_score, game_id);
 				else
-					sim_fill_record(&buf[n_rec++], &gs, w_score, game_id);
+					sim_fill_record(&buf[n_rec++], &gs, label_score, game_id);
 			}
 			if (sfp && !w_rand && !b_rand && cur_max_len >= cfg.save_seeds_min_len &&
 			    n_saved_seeds < (size_t)cfg.save_seeds_per_game &&
@@ -443,6 +483,7 @@ int main(int argc, char **argv)
 		fclose(sfp);
 	fclose(fp);
 	free(seeds_in);
+	free(net_b);
 	free(net);
 	return 0;
 }

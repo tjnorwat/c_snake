@@ -35,6 +35,7 @@ def main() -> None:
     ap.add_argument("--save-seeds-stride", type=int, default=10)
     ap.add_argument("--format", default="v1", choices=["v1", "v2"])
     ap.add_argument("--nnue", default=None)
+    ap.add_argument("--nnue-b", default=None)
     ap.add_argument("--seed", type=int, default=1000)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
@@ -54,7 +55,7 @@ def main() -> None:
 
     print(
         f"run_selfplay: games={args.games} workers={workers} depth={args.depth} "
-        f"eval={args.nnue or 'HCE'} out={args.out}"
+        f"eval={args.nnue or 'HCE'} opp={args.nnue_b or args.nnue or 'HCE'} out={args.out}"
     )
 
     for w in range(workers):
@@ -100,6 +101,8 @@ def main() -> None:
         ]
         if args.nnue:
             cmd.extend(["--nnue", args.nnue])
+        if args.nnue_b:
+            cmd.extend(["--nnue-b", args.nnue_b])
         if args.seed_file is not None:
             cmd.extend(["--seed-file", str(args.seed_file)])
         if args.save_seeds is not None:

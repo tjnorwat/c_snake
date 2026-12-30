@@ -38,6 +38,10 @@ constexpr u32 NNUE_V7_MAGIC = 0x374E4E53u; /* "SNN7" little-endian */
 constexpr u32 NNUE_V7_VERSION = 7u;
 constexpr u32 NNUE_V8_MAGIC = 0x384E4E53u; /* "SNN8" little-endian */
 constexpr u32 NNUE_V8_VERSION = 8u;
+constexpr u32 NNUE_V9_MAGIC = 0x394E4E53u; /* "SNN9" little-endian */
+constexpr u32 NNUE_V9_VERSION = 9u;
+constexpr u32 NNUE_V10_MAGIC = 0x30314E53u; /* "SN10" little-endian */
+constexpr u32 NNUE_V10_VERSION = 10u;
 
 /* Global feature offsets per perspective ("us" vs "them") — shared by v1 and v2. */
 constexpr i32 NNUE_PLANE_US_HEAD = 0;
@@ -243,6 +247,8 @@ constexpr i32 NNUE_V4_L3_IN = NNUE_L1_SIZE + NNUE_L2_SIZE; /* h1 skip + h2: 64 *
 constexpr i32 NNUE_NUM_BUCKETS = 8;
 constexpr i32 NNUE_V6_NUM_BUCKETS = 16; /* 8 total-len bins x {connected, tv_separated} */
 constexpr i32 NNUE_V7_NUM_BUCKETS = 10; /* 8 connected len bins + 2 separated bins (<46, >=46) */
+constexpr i32 NNUE_V10_LEN_BINS = 11;   /* <14,14-21,22-29,30-37,38-45,46-53,54-61,62-69,70-77,78-85,86+ */
+constexpr i32 NNUE_V10_NUM_BUCKETS = NNUE_V10_LEN_BINS * 2; /* 22: 11 len bins x {conn, sep} */
 
 /*
  * Quantization constants (matching Stockfish's integer pipeline).
@@ -272,6 +278,10 @@ enum nnue_arch : u8 {
 	NNUE_ARCH_V7S = 10,/* FT=256, 10 buckets */
 	NNUE_ARCH_V8 = 11, /* FT=384 i8, u8 L1 dpbusd, 10 buckets */
 	NNUE_ARCH_V8S = 12,/* FT=256 i8, u8 L1 dpbusd, 10 buckets */
+	NNUE_ARCH_V9 = 13, /* SNN6 feats, FT=384 i8, u8 L1 dpbusd, 16 buckets */
+	NNUE_ARCH_V9S = 14,/* SNN6 feats, FT=256 i8, u8 L1 dpbusd, 16 buckets */
+	NNUE_ARCH_V10 = 15,/* SNN6 feats, FT=384 i8, u8 L1 dpbusd, 22 buckets */
+	NNUE_ARCH_V10S = 16,/* SNN6 feats, FT=256 i8, u8 L1 dpbusd, 22 buckets */
 };
 
 struct nnue_header {
@@ -414,6 +424,34 @@ struct nnue_v8s_data {
 	alignas(64) struct nnue_v5s_layer_stack stacks[NNUE_V7_NUM_BUCKETS];
 };
 
+struct nnue_v9_data {
+	alignas(64) i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_V4_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_V4_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V6_NUM_FEATURES][NNUE_V6_NUM_BUCKETS];
+	alignas(64) struct nnue_v4_layer_stack stacks[NNUE_V6_NUM_BUCKETS];
+};
+
+struct nnue_v9s_data {
+	alignas(64) i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V6_NUM_FEATURES][NNUE_V6_NUM_BUCKETS];
+	alignas(64) struct nnue_v5s_layer_stack stacks[NNUE_V6_NUM_BUCKETS];
+};
+
+struct nnue_v10_data {
+	alignas(64) i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_V4_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_V4_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V6_NUM_FEATURES][NNUE_V10_NUM_BUCKETS];
+	alignas(64) struct nnue_v4_layer_stack stacks[NNUE_V10_NUM_BUCKETS];
+};
+
+struct nnue_v10s_data {
+	alignas(64) i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V6_NUM_FEATURES][NNUE_V10_NUM_BUCKETS];
+	alignas(64) struct nnue_v5s_layer_stack stacks[NNUE_V10_NUM_BUCKETS];
+};
+
 struct nnue_net {
 	enum nnue_arch arch;
 	union {
@@ -429,11 +467,16 @@ struct nnue_net {
 		struct nnue_v7s_data v7s;
 		struct nnue_v8_data v8;
 		struct nnue_v8s_data v8s;
+		struct nnue_v9_data v9;
+		struct nnue_v9s_data v9s;
+		struct nnue_v10_data v10;
+		struct nnue_v10s_data v10s;
 	};
-	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6/SNN7). */
+	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN10). */
 	union {
 		alignas(64) i32 v6[NNUE_V6_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 		alignas(64) i32 v7[NNUE_V7_NUM_BUCKETS][NNUE_V7_NUM_FEATURES];
+		alignas(64) i32 v10[NNUE_V10_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 	} psqt_t;
 	/* Runtime-only i8 copy of FT weights ([-128,127]) for half-bandwidth AVX-512BW loads (SNN6/SNN7). */
 	union {
@@ -450,7 +493,7 @@ struct nnue_accumulator {
 		alignas(64) i16 v[2][NNUE_FT_SIZE];
 		alignas(64) i16 v4[2][NNUE_V4_FT_SIZE];
 	};
-	alignas(32) i32 psqt[2][NNUE_V6_NUM_BUCKETS];
+	alignas(32) i32 psqt[2][NNUE_V10_NUM_BUCKETS];
 };
 
 static inline i32 nnue_bucket(const struct gamestate *state)
@@ -475,6 +518,18 @@ static inline i32 nnue_v6_bucket(const struct gamestate *state, bool tv_separate
 	if (b >= NNUE_NUM_BUCKETS)
 		b = NNUE_NUM_BUCKETS - 1;
 	return tv_separated ? (NNUE_NUM_BUCKETS + b) : b;
+}
+
+static inline i32 nnue_v10_bucket(const struct gamestate *state, bool tv_separated)
+{
+	i32 total_len = (i32)state->white.length + (i32)state->black.length;
+	i32 b = (total_len - 6) / 8;
+
+	if (b < 0)
+		b = 0;
+	if (b >= NNUE_V10_LEN_BINS)
+		b = NNUE_V10_LEN_BINS - 1;
+	return tv_separated ? (NNUE_V10_LEN_BINS + b) : b;
 }
 
 static inline i32 nnue_v7_bucket(const struct gamestate *state, bool tv_separated)

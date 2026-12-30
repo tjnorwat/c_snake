@@ -2317,7 +2317,8 @@ static void test_nnue_search_matches_ref_and_hce_limit(void)
 
 	/* Aspiration windows, TT reuse, min-beta, H2H ordering, root FL cut, and root PVS must preserve exact minimax score. */
 	u32 full_opts = SEARCH_ASPIRATION | SEARCH_TT_REUSE | SEARCH_H2H_ORDER |
-			SEARCH_ROOT_FL_CUT | SEARCH_ASP_TIGHT | SEARCH_MIN_BETA | SEARCH_ROOT_PVS;
+			SEARCH_ROOT_FL_CUT | SEARCH_ASP_TIGHT | SEARCH_MIN_BETA | SEARCH_ROOT_PVS |
+			SEARCH_INNER_PVS | SEARCH_SMP_DIVERSE;
 	struct search_result asp = iterative_deepening_opts(&gs, 4, net, &nodes, 0, 0,
 							    SEARCH_ASPIRATION | SEARCH_TT_REUSE);
 	CHECK(asp.depth == 4 && asp.score == ref_nnue_search(&gs, net, 4, 0, nullptr));

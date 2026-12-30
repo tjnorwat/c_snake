@@ -16,9 +16,9 @@ static u64 search_now_ns(void)
 	return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
 }
 
-/* Default 1M entries (16 MB); auto-grows to 4M entries (64 MB) for Lazy SMP threads >= 4. */
-constexpr u32 TT_DEFAULT_SIZE = 1u << 20;
-constexpr u32 TT_SMP_SIZE = 1u << 25;
+/* Default 512K 2-way buckets (16 MB); auto-grows to 2M 2-way buckets (64 MB) for Lazy SMP threads >= 4. */
+constexpr u32 TT_DEFAULT_SIZE = 1u << 19;
+constexpr u32 TT_SMP_SIZE = 1u << 21;
 constexpr i32 MATE_BOUND = SCORE_MATE - 1000;
 constexpr i32 MAX_SEARCH_PLY = 128;
 constexpr i32 MAX_SEARCH_THREADS = 32;
@@ -49,8 +49,14 @@ struct tt_entry {
 
 static_assert(sizeof(struct tt_entry) == 16);
 
+struct tt_bucket {
+	struct tt_entry slot[2]; /* [0]: depth-preferred, [1]: always-replace */
+};
+
+static_assert(sizeof(struct tt_bucket) == 32);
+
 struct tt_slot {
-	struct tt_entry *table;
+	struct tt_bucket *table;
 	u32 size;
 	u32 mask;
 	u8 gen;
@@ -63,7 +69,7 @@ struct tt_slot {
 static struct tt_slot g_tt_slots[2];
 static i32 g_tt_cur_slot = 0;
 
-static struct tt_entry *tt = nullptr;
+static struct tt_bucket *tt = nullptr;
 static u32 tt_size = 0;
 static u32 tt_mask = 0;
 static u8 tt_gen = 1;
@@ -118,7 +124,7 @@ static void tt_ensure_size(u32 wanted)
 {
 	if (tt && tt_size >= wanted)
 		return;
-	struct tt_entry *new_tt = calloc(wanted, sizeof(*new_tt));
+	struct tt_bucket *new_tt = calloc(wanted, sizeof(*new_tt));
 	if (!new_tt)
 		return;
 	free(tt);
@@ -199,6 +205,18 @@ static u64 splitmix64(u64 *state)
 	return z ^ (z >> 31);
 }
 
+static inline void tt_zero_all(void)
+{
+	if (!tt)
+		return;
+	for (u32 i = 0; i < tt_size; i++) {
+		for (int s = 0; s < 2; s++) {
+			atomic_store_explicit(&tt[i].slot[s].key, 0ULL, memory_order_relaxed);
+			atomic_store_explicit(&tt[i].slot[s].data, 0ULL, memory_order_relaxed);
+		}
+	}
+}
+
 void tt_init(void)
 {
 	u64 rng = 0xc0ffeeull ^ 0x9e3779b97f4a7c15ULL;
@@ -221,12 +239,7 @@ void tt_init(void)
 	}
 
 	tt_ensure_size(TT_DEFAULT_SIZE);
-	if (tt) {
-		for (u32 i = 0; i < tt_size; i++) {
-			atomic_store_explicit(&tt[i].key, 0ULL, memory_order_relaxed);
-			atomic_store_explicit(&tt[i].data, 0ULL, memory_order_relaxed);
-		}
-	}
+	tt_zero_all();
 	tt_gen = 1;
 }
 
@@ -235,12 +248,7 @@ void tt_clear(void)
 	tt_gen++;
 	g_tt_reuse_valid = false;
 	if (tt_gen == 0) {
-		if (tt) {
-			for (u32 i = 0; i < tt_size; i++) {
-				atomic_store_explicit(&tt[i].key, 0ULL, memory_order_relaxed);
-				atomic_store_explicit(&tt[i].data, 0ULL, memory_order_relaxed);
-			}
-		}
+		tt_zero_all();
 		tt_gen = 1;
 	}
 }
@@ -254,24 +262,14 @@ static void tt_prepare(const struct nnue_net *net, u32 flags, i32 contempt)
 	    key_flags == g_tt_owner_flags && contempt == g_tt_owner_contempt) {
 		tt_gen++;
 		if (tt_gen == 0) {
-			if (tt) {
-				for (u32 i = 0; i < tt_size; i++) {
-					atomic_store_explicit(&tt[i].key, 0ULL, memory_order_relaxed);
-					atomic_store_explicit(&tt[i].data, 0ULL, memory_order_relaxed);
-				}
-			}
+			tt_zero_all();
 			tt_gen = 1;
 		}
 		return;
 	}
 	/* Full clear when switching evaluators/extension/contempt semantics under reuse mode. */
 	if (flags & SEARCH_TT_REUSE) {
-		if (tt) {
-			for (u32 i = 0; i < tt_size; i++) {
-				atomic_store_explicit(&tt[i].key, 0ULL, memory_order_relaxed);
-				atomic_store_explicit(&tt[i].data, 0ULL, memory_order_relaxed);
-			}
-		}
+		tt_zero_all();
 		tt_gen = 1;
 		g_tt_owner_net = net;
 		g_tt_owner_flags = key_flags;
@@ -363,57 +361,100 @@ static i32 score_from_tt(i32 score, i32 ply)
 static bool tt_probe(u64 key, i32 depth, i32 alpha, i32 beta, i32 ply, bool allow_stale, i32 *score,
 		     enum square *out_w, enum square *out_b)
 {
-	struct tt_entry *e = &tt[key & tt_mask];
-	u64 d = atomic_load_explicit(&e->data, memory_order_relaxed);
-	u64 k = atomic_load_explicit(&e->key, memory_order_relaxed);
-	u8 egen = tt_data_gen(d);
+	struct tt_bucket *b = &tt[key & tt_mask];
 
-	if ((k ^ d) != key || (!allow_stale && egen != tt_gen) || egen == 0)
+	for (int s = 0; s < 2; s++) {
+		struct tt_entry *e = &b->slot[s];
+		u64 d = atomic_load_explicit(&e->data, memory_order_relaxed);
+		u64 k = atomic_load_explicit(&e->key, memory_order_relaxed);
+		u8 egen = tt_data_gen(d);
+
+		if ((k ^ d) != key || (!allow_stale && egen != tt_gen) || egen == 0)
+			continue;
+
+		*out_w = tt_data_best_w(d);
+		*out_b = tt_data_best_b(d);
+
+		if (tt_data_depth(d) < depth)
+			return false;
+
+		i32 sc = score_from_tt(tt_data_score(d), ply);
+		u8 flag = tt_data_flag(d);
+
+		if (flag == TT_EXACT || (flag == TT_LOWER && sc >= beta) || (flag == TT_UPPER && sc <= alpha)) {
+			*score = sc;
+			return true;
+		}
 		return false;
-
-	*out_w = tt_data_best_w(d);
-	*out_b = tt_data_best_b(d);
-
-	if (tt_data_depth(d) < depth)
-		return false;
-
-	i32 s = score_from_tt(tt_data_score(d), ply);
-	u8 flag = tt_data_flag(d);
-
-	if (flag == TT_EXACT) {
-		*score = s;
-		return true;
-	}
-	if (flag == TT_LOWER && s >= beta) {
-		*score = s;
-		return true;
-	}
-	if (flag == TT_UPPER && s <= alpha) {
-		*score = s;
-		return true;
 	}
 	return false;
 }
 
 static void tt_store(u64 key, i32 depth, i32 score, u8 flag, i32 ply, enum square best_w, enum square best_b)
 {
-	struct tt_entry *e = &tt[key & tt_mask];
-	u64 ed = atomic_load_explicit(&e->data, memory_order_relaxed);
-	u64 ek = atomic_load_explicit(&e->key, memory_order_relaxed);
+	struct tt_bucket *b = &tt[key & tt_mask];
+	u64 d0 = atomic_load_explicit(&b->slot[0].data, memory_order_relaxed);
+	u64 k0 = atomic_load_explicit(&b->slot[0].key, memory_order_relaxed);
+	bool m0 = (k0 ^ d0) == key;
 
-	/* Prefer deeper entries for the same key and generation; preserve move hint if missing. */
-	if ((ek ^ ed) == key && tt_data_gen(ed) == tt_gen) {
-		if (tt_data_depth(ed) > depth)
-			return;
-		if (best_w == SQ_NONE)
-			best_w = tt_data_best_w(ed);
-		if (best_b == SQ_NONE)
-			best_b = tt_data_best_b(ed);
+	if (m0) {
+		if (tt_data_gen(d0) == tt_gen) {
+			if (tt_data_depth(d0) > depth)
+				return;
+			if (best_w == SQ_NONE)
+				best_w = tt_data_best_w(d0);
+			if (best_b == SQ_NONE)
+				best_b = tt_data_best_b(d0);
+		}
+		u64 nd = tt_pack(score_to_tt(score, ply), depth, flag, tt_gen, best_w, best_b);
+		atomic_store_explicit(&b->slot[0].key, key ^ nd, memory_order_relaxed);
+		atomic_store_explicit(&b->slot[0].data, nd, memory_order_relaxed);
+		return;
+	}
+
+	u64 d1 = atomic_load_explicit(&b->slot[1].data, memory_order_relaxed);
+	u64 k1 = atomic_load_explicit(&b->slot[1].key, memory_order_relaxed);
+	bool m1 = (k1 ^ d1) == key;
+
+	if (m1) {
+		if (tt_data_gen(d1) == tt_gen) {
+			if (tt_data_depth(d1) > depth)
+				return;
+			if (best_w == SQ_NONE)
+				best_w = tt_data_best_w(d1);
+			if (best_b == SQ_NONE)
+				best_b = tt_data_best_b(d1);
+		}
+		u8 g0 = tt_data_gen(d0);
+		if (g0 == 0 || g0 != tt_gen || depth >= tt_data_depth(d0)) {
+			u64 nd = tt_pack(score_to_tt(score, ply), depth, flag, tt_gen, best_w, best_b);
+			if (g0 != 0 && g0 == tt_gen) {
+				atomic_store_explicit(&b->slot[1].key, k0, memory_order_relaxed);
+				atomic_store_explicit(&b->slot[1].data, d0, memory_order_relaxed);
+			}
+			atomic_store_explicit(&b->slot[0].key, key ^ nd, memory_order_relaxed);
+			atomic_store_explicit(&b->slot[0].data, nd, memory_order_relaxed);
+		} else {
+			u64 nd = tt_pack(score_to_tt(score, ply), depth, flag, tt_gen, best_w, best_b);
+			atomic_store_explicit(&b->slot[1].key, key ^ nd, memory_order_relaxed);
+			atomic_store_explicit(&b->slot[1].data, nd, memory_order_relaxed);
+		}
+		return;
 	}
 
 	u64 nd = tt_pack(score_to_tt(score, ply), depth, flag, tt_gen, best_w, best_b);
-	atomic_store_explicit(&e->key, key ^ nd, memory_order_relaxed);
-	atomic_store_explicit(&e->data, nd, memory_order_relaxed);
+	u8 g0 = tt_data_gen(d0);
+	if (g0 == 0 || g0 != tt_gen || depth >= tt_data_depth(d0)) {
+		if (g0 != 0 && g0 == tt_gen) {
+			atomic_store_explicit(&b->slot[1].key, k0, memory_order_relaxed);
+			atomic_store_explicit(&b->slot[1].data, d0, memory_order_relaxed);
+		}
+		atomic_store_explicit(&b->slot[0].key, key ^ nd, memory_order_relaxed);
+		atomic_store_explicit(&b->slot[0].data, nd, memory_order_relaxed);
+	} else {
+		atomic_store_explicit(&b->slot[1].key, key ^ nd, memory_order_relaxed);
+		atomic_store_explicit(&b->slot[1].data, nd, memory_order_relaxed);
+	}
 }
 
 static inline void promote_sq(enum square *arr, u8 count, u8 *pos, enum square sq)
@@ -499,6 +540,7 @@ struct search_ctx {
 	enum square killer_b[MAX_SEARCH_PLY];
 	i32 hist_w[SQUARE_NB];
 	i32 hist_b[SQUARE_NB];
+	i32 tid;
 };
 
 static inline void hist_bump(i32 *hist, enum square sq, i32 depth)
@@ -619,11 +661,13 @@ static i32 maximin_ex(struct gamestate *state, i32 depth, i32 alpha, i32 beta, i
 
 	enum square kw = ply < MAX_SEARCH_PLY ? ctx->killer_w[ply] : SQ_NONE;
 	enum square kb = ply < MAX_SEARCH_PLY ? ctx->killer_b[ply] : SQ_NONE;
-	order_moves(&wmoves, tt_w, kw, ctx->hist_w, 0);
-	order_moves(&bmoves, tt_b, kb, ctx->hist_b, 0);
+	i32 rot = ((ctx->flags & SEARCH_SMP_DIVERSE) && ctx->tid > 0) ? (ctx->tid + ply) : 0;
+	order_moves(&wmoves, tt_w, kw, ctx->hist_w, rot);
+	order_moves(&bmoves, tt_b, kb, ctx->hist_b, rot);
 
 	bool use_h2h = (ctx->flags & SEARCH_H2H_ORDER) != 0 && state->black.length > state->white.length;
 	bool use_min_beta = (ctx->flags & SEARCH_MIN_BETA) != 0;
+	bool use_inner_pvs = (ctx->flags & SEARCH_INNER_PVS) != 0;
 
 	best = -SCORE_INF;
 
@@ -664,8 +708,16 @@ static i32 maximin_ex(struct gamestate *state, i32 depth, i32 alpha, i32 beta, i
 					nnue_update(ctx->net, &child_acc, acc, &prev, state);
 				}
 				i32 child_b = (use_min_beta && worst < beta) ? worst : beta;
-				score = maximin_ex(state, child_depth, alpha, child_b, ply + 1,
-						   ext_used + ext, ctx, &child_acc);
+				if (use_inner_pvs && wi > 0 && child_depth >= 1 && child_b > alpha + 1) {
+					score = maximin_ex(state, child_depth, alpha, alpha + 1, ply + 1,
+							   ext_used + ext, ctx, &child_acc);
+					if (!ctx->aborted && score > alpha && score < child_b)
+						score = maximin_ex(state, child_depth, alpha, child_b, ply + 1,
+								   ext_used + ext, ctx, &child_acc);
+				} else {
+					score = maximin_ex(state, child_depth, alpha, child_b, ply + 1,
+							   ext_used + ext, ctx, &child_acc);
+				}
 			}
 			undo_turn(state, &undo);
 
@@ -975,6 +1027,7 @@ static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 
 		.flags = flags,
 		.contempt = contempt,
 		.aborted = false,
+		.tid = tid,
 	};
 	struct nnue_accumulator root_acc;
 
@@ -995,6 +1048,10 @@ static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 
 
 		i32 asp_min_depth = (flags & SEARCH_ASP_TIGHT) ? 3 : 4;
 		i32 init_delta = (flags & SEARCH_ASP_TIGHT) ? 5 : 35;
+		if ((flags & SEARCH_SMP_DIVERSE) && tid > 0) {
+			static const i32 dtab[4] = { 5, 12, 22, 35 };
+			init_delta = dtab[tid & 3];
+		}
 		if ((flags & SEARCH_ASPIRATION) && !(flags & SEARCH_NASH_ROOT) && depth >= asp_min_depth &&
 		    result.score > -MATE_BOUND && result.score < MATE_BOUND) {
 			i32 delta = init_delta;

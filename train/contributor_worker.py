@@ -41,27 +41,29 @@ def safe_eval_filename(name: str, sha: str) -> str:
     return clean
 
 
-def resolve_eval_path(base: str, args: argparse.Namespace, job: dict) -> Path:
-    want_sha = str(job["eval_sha256"])
-    if args.nnue is not None and args.nnue.is_file():
+def resolve_eval_by_sha(
+    base: str, args: argparse.Namespace, want_sha: str, want_name: str, is_primary: bool
+) -> Path:
+    if is_primary and args.nnue is not None and args.nnue.is_file():
         local_sha = sha256_file(args.nnue)
         if local_sha == want_sha:
             return args.nnue
         if args.no_auto_update:
             raise SystemExit(
                 f"local --nnue SHA256 {local_sha[:12]}... != collector {want_sha[:12]}... "
-                f"(expected {job['eval_name']})"
+                f"(expected {want_name})"
             )
 
     eval_dir = args.nnue.parent if args.nnue is not None else args.eval_dir
-    target = eval_dir / safe_eval_filename(str(job.get("eval_name", "")), want_sha)
+    target = eval_dir / safe_eval_filename(want_name, want_sha)
     if target.is_file() and sha256_file(target) == want_sha:
         return target
 
     if args.no_auto_update:
         raise SystemExit(f"missing local eval matching collector SHA256 {want_sha[:12]}... ({target})")
 
-    req = urllib.request.Request(f"{base}/eval", headers={"X-Contributor-Token": args.token})
+    endpoint = f"{base}/eval" if is_primary else f"{base}/eval/{want_sha}"
+    req = urllib.request.Request(endpoint, headers={"X-Contributor-Token": args.token})
     try:
         with urllib.request.urlopen(req, timeout=120) as r:
             eval_data = r.read()
@@ -69,7 +71,7 @@ def resolve_eval_path(base: str, args: argparse.Namespace, job: dict) -> Path:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise SystemExit(
-                "collector does not expose /eval (404); update collector_server.py or pass matching --nnue"
+                f"collector does not expose {endpoint} (404); update collector_server.py or place {target} locally"
             )
         raise SystemExit(f"eval download failed ({exc.code}): {exc.read().decode('utf-8', errors='replace')}")
 
@@ -90,6 +92,10 @@ def resolve_eval_path(base: str, args: argparse.Namespace, job: dict) -> Path:
     return target
 
 
+def resolve_eval_path(base: str, args: argparse.Namespace, job: dict) -> Path:
+    return resolve_eval_by_sha(base, args, str(job["eval_sha256"]), str(job.get("eval_name", "")), is_primary=True)
+
+
 def run_one_job(args: argparse.Namespace) -> bool:
     base = args.server.rstrip("/")
     try:
@@ -102,6 +108,10 @@ def run_one_job(args: argparse.Namespace) -> bool:
 
     nnue_path = resolve_eval_path(base, args, job)
     local_sha = str(job["eval_sha256"])
+    opp_sha = str(job.get("eval_b_sha256", "") or "")
+    nnue_b_path: Path | None = None
+    if opp_sha and opp_sha != local_sha:
+        nnue_b_path = resolve_eval_by_sha(base, args, opp_sha, str(job.get("eval_b_name", "")), is_primary=False)
 
     with tempfile.TemporaryDirectory(prefix="bs_contrib_") as td:
         td_path = Path(td)
@@ -162,6 +172,8 @@ def run_one_job(args: argparse.Namespace) -> bool:
             "--out",
             str(out_bin),
         ]
+        if nnue_b_path is not None:
+            cmd.extend(["--nnue-b", str(nnue_b_path.resolve())])
         if seed_path is not None:
             cmd.extend(["--seed-file", str(seed_path)])
 

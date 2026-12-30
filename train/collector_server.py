@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import secrets
 import threading
 import time
@@ -63,6 +64,30 @@ class CollectorState:
             raise SystemExit(f"--nnue file not found: {self.eval_path}")
         self.eval_bytes: bytes = self.eval_path.read_bytes()
         self.eval_sha256 = hashlib.sha256(self.eval_bytes).hexdigest()
+        # Optional opponent pool for true cross-play inside the same wave.
+        self.pool_by_sha: dict[str, tuple[Path, bytes]] = {
+            self.eval_sha256: (self.eval_path, self.eval_bytes)
+        }
+        self.pool_entries: list[tuple[str, str, int]] = []  # (name, sha256, weight)
+        for raw_spec in args.nnue_pool or []:
+            if ":" in raw_spec:
+                p_str, w_str = raw_spec.rsplit(":", 1)
+                wt = int(w_str)
+            else:
+                p_str, wt = raw_spec, 1
+            if wt < 1:
+                raise SystemExit(f"--nnue-pool weight must be >= 1: {raw_spec}")
+            p = Path(p_str)
+            if not p.is_file():
+                raise SystemExit(f"--nnue-pool file not found: {p}")
+            b = p.read_bytes()
+            sha = hashlib.sha256(b).hexdigest()
+            self.pool_by_sha[sha] = (p, b)
+            self.pool_entries.append((p.name, sha, wt))
+        if self.pool_entries:
+            wg = math.gcd(*(w for _, _, w in self.pool_entries))
+            self.pool_entries = [(n, s, w // wg) for n, s, w in self.pool_entries]
+        self.pool_weight_total = sum(w for _, _, w in self.pool_entries)
         self.seed_pack: Path | None = args.seed_pack if (args.seed_pack and args.seed_pack.is_file()) else None
         if args.seed_pack is not None and self.seed_pack is None:
             raise SystemExit(f"--seed-pack file not found: {args.seed_pack}")
@@ -70,6 +95,21 @@ class CollectorState:
         self.seed_pack_sha256 = (
             hashlib.sha256(self.seed_pack_bytes).hexdigest() if self.seed_pack_bytes is not None else ""
         )
+        self.seed_pack_pct = args.seed_pack_pct if self.seed_pack is not None else 0
+        if self.seed_pack_pct < 0 or self.seed_pack_pct > 100:
+            raise SystemExit("--seed-pack-pct must be in [0, 100]")
+        if self.pool_entries or (self.seed_pack is not None and self.seed_pack_pct != 100):
+            sig_obj = {
+                "primary": self.eval_sha256,
+                "pool": [(sha, wt) for _, sha, wt in self.pool_entries],
+                "seed_pack": self.seed_pack_sha256,
+                "seed_pack_pct": self.seed_pack_pct,
+            }
+            self.wave_sig_sha256 = hashlib.sha256(
+                json.dumps(sig_obj, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+        else:
+            self.wave_sig_sha256 = self.eval_sha256
         self.job_games = args.job_games
         self.depth = args.depth
         self.depth_hi = args.depth_hi
@@ -112,15 +152,15 @@ class CollectorState:
             self.quarantined_shards = int(st.get("quarantined_shards", 0))
             self.wave_eval_sha256 = str(st.get("wave_eval_sha256", ""))
             self.wave_jobs_assigned = int(st.get("wave_jobs_assigned", 0))
-            if args.reset_jobs or self.wave_eval_sha256 != self.eval_sha256:
-                self.wave_eval_sha256 = self.eval_sha256
+            if args.reset_jobs or self.wave_eval_sha256 != self.wave_sig_sha256:
+                self.wave_eval_sha256 = self.wave_sig_sha256
                 self.wave_jobs_assigned = 0
                 self._save_locked()
         else:
             self.next_seed = args.seed_start
             self.next_game_offset = 0
             self.quarantined_shards = 0
-            self.wave_eval_sha256 = self.eval_sha256
+            self.wave_eval_sha256 = self.wave_sig_sha256
             self.wave_jobs_assigned = 0
             self._save_locked()
 
@@ -150,6 +190,27 @@ class CollectorState:
         )
         tmp.replace(self.state_file)
 
+    def _pick_opp(self, job_idx: int) -> tuple[str, str]:
+        if not self.pool_entries:
+            return "", ""
+        # Deterministic exact weighted schedule across GCD-reduced weights.
+        pos = job_idx % self.pool_weight_total
+        acc = 0
+        for name, sha, wt in self.pool_entries:
+            acc += wt
+            if pos < acc:
+                if sha == self.eval_sha256:
+                    return "", ""
+                return name, sha
+        return "", ""
+
+    def _job_uses_seed_pack(self, job_idx: int) -> bool:
+        if self.seed_pack is None or self.seed_pack_pct <= 0:
+            return False
+        if self.seed_pack_pct >= 100:
+            return True
+        return ((job_idx + 1) * self.seed_pack_pct) // 100 != (job_idx * self.seed_pack_pct) // 100
+
     def validate_job_meta(self, job_meta: object) -> tuple[bool, str]:
         if not isinstance(job_meta, dict):
             return False, "X-Job-Meta must be a JSON object"
@@ -166,12 +227,27 @@ class CollectorState:
             "food_boost_min": self.food_boost_min,
             "food_boost_until_len": self.food_boost_until_len,
             "record_min_len": self.record_min_len,
-            "has_seed_pack": self.seed_pack is not None,
-            "seed_pack_sha256": self.seed_pack_sha256,
         }
         for key, want in expected_exact.items():
             if key not in job_meta or job_meta[key] != want:
                 return False, f"X-Job-Meta mismatch for {key}: got {job_meta.get(key)!r}, expected {want!r}"
+        has_sp = job_meta.get("has_seed_pack")
+        sp_sha = job_meta.get("seed_pack_sha256")
+        if not isinstance(has_sp, bool):
+            return False, "X-Job-Meta missing boolean has_seed_pack"
+        if has_sp:
+            if self.seed_pack is None or self.seed_pack_pct <= 0:
+                return False, "X-Job-Meta unexpectedly has_seed_pack=True"
+            if sp_sha != self.seed_pack_sha256:
+                return False, f"X-Job-Meta seed_pack_sha256 mismatch: got {sp_sha!r}"
+        else:
+            if self.seed_pack is not None and self.seed_pack_pct >= 100:
+                return False, "X-Job-Meta missing required seed pack"
+            if sp_sha not in ("", None):
+                return False, f"X-Job-Meta unexpected seed_pack_sha256 when has_seed_pack=False: {sp_sha!r}"
+        eval_b_sha = job_meta.get("eval_b_sha256", "")
+        if not isinstance(eval_b_sha, str) or (eval_b_sha and eval_b_sha not in self.pool_by_sha):
+            return False, f"X-Job-Meta eval_b_sha256 not in configured pool: {eval_b_sha!r}"
         seed = job_meta.get("seed")
         games = job_meta.get("games")
         if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
@@ -193,8 +269,11 @@ class CollectorState:
         with self.lock:
             if assign and self.max_jobs > 0 and self.wave_jobs_assigned >= self.max_jobs:
                 return None
+            job_idx = self.wave_jobs_assigned
             seed = self.next_seed
             game_offset = self.next_game_offset
+            opp_name, opp_sha = self._pick_opp(job_idx)
+            use_sp = self._job_uses_seed_pack(job_idx)
             if assign:
                 self.next_seed += 100000003
                 self.next_game_offset += self.job_games
@@ -204,6 +283,8 @@ class CollectorState:
             return {
                 "eval_name": self.eval_path.name,
                 "eval_sha256": self.eval_sha256,
+                "eval_b_name": opp_name,
+                "eval_b_sha256": opp_sha,
                 "format": "v2",
                 "games": self.job_games,
                 "seed": seed,
@@ -220,8 +301,10 @@ class CollectorState:
                 "food_boost_min": self.food_boost_min,
                 "food_boost_until_len": self.food_boost_until_len,
                 "record_min_len": self.record_min_len,
-                "has_seed_pack": self.seed_pack is not None,
-                "seed_pack_sha256": self.seed_pack_sha256,
+                "has_seed_pack": use_sp,
+                "seed_pack_sha256": self.seed_pack_sha256 if use_sp else "",
+                "pool": [{"name": n, "sha256": s[:12], "weight": w} for n, s, w in self.pool_entries],
+                "seed_pack_pct": self.seed_pack_pct,
                 "max_jobs": self.max_jobs,
                 "jobs_assigned": self.wave_jobs_assigned,
                 "jobs_remaining": remaining,
@@ -268,16 +351,25 @@ def make_handler(state: CollectorState):
                     return
                 self._send_json(200, spec)
                 return
-            if self.path == "/eval":
+            if self.path == "/eval" or self.path.startswith("/eval/"):
                 token = self.headers.get("X-Contributor-Token", "")
                 if state.resolve_contributor(token) is None:
                     self._send_json(403, {"error": "invalid contributor token"})
                     return
-                data = state.eval_bytes
+                if self.path == "/eval":
+                    epath, data, esha = state.eval_path, state.eval_bytes, state.eval_sha256
+                else:
+                    req_sha = self.path[len("/eval/") :]
+                    entry = state.pool_by_sha.get(req_sha)
+                    if entry is None:
+                        self._send_json(404, {"error": f"eval sha not found in pool: {req_sha}"})
+                        return
+                    epath, data = entry
+                    esha = req_sha
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("X-Eval-Sha256", state.eval_sha256)
-                self.send_header("X-Eval-Name", state.eval_path.name)
+                self.send_header("X-Eval-Sha256", esha)
+                self.send_header("X-Eval-Name", epath.name)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -412,10 +504,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Distributed self-play TRV2 collector server.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8780)
-    ap.add_argument("--nnue", type=Path, required=True, help="Active reference NNUE weights file")
+    ap.add_argument("--nnue", type=Path, required=True, help="Active primary NNUE weights file (labels scores)")
+    ap.add_argument("--nnue-pool", nargs="*", default=None, help="Optional opponent pool PATH[:WEIGHT] for true cross-play")
     ap.add_argument("--data-dir", type=Path, default=Path("collector_data"))
     ap.add_argument("--tokens", type=Path, default=None, help="Optional JSON map {token: contributor_name}")
     ap.add_argument("--seed-pack", type=Path, default=None, help="Optional BSLD seed pack served at /seed-pack")
+    ap.add_argument("--seed-pack-pct", type=int, default=100, help="Percent of jobs using --seed-pack (0..100, default 100)")
     ap.add_argument("--job-games", type=int, default=2000)
     ap.add_argument("--max-jobs", type=int, default=0, help="Stop assigning jobs after N jobs for current eval (0=unlimited)")
     ap.add_argument("--reset-jobs", action="store_true", help="Reset wave job counter to 0 on startup")
@@ -438,10 +532,13 @@ def main() -> None:
     if not state.tokens:
         print("WARNING: no --tokens file provided; running in open-quarantine mode", flush=True)
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    pool_desc = ",".join(f"{n}:{w}" for n, _, w in state.pool_entries) if state.pool_entries else "self"
     print(
         f"collector listening on http://{args.host}:{args.port} "
         f"eval={state.eval_path.name} ({state.eval_sha256[:12]}...) "
-        f"dir={state.data_dir} seed_pack={'yes' if state.seed_pack else 'no'} "
+        f"pool=[{pool_desc}] "
+        f"dir={state.data_dir} seed_pack={'yes' if state.seed_pack else 'no'}"
+        f"{f' ({state.seed_pack_pct}%)' if state.seed_pack else ''} "
         f"max_jobs={state.max_jobs if state.max_jobs > 0 else 'unlimited'} "
         f"(assigned={state.wave_jobs_assigned})",
         flush=True,

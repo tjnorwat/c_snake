@@ -2408,10 +2408,71 @@ static inline void apply_psqt_deltas_10_raw(const i32 (*psqt_w)[NNUE_V7_NUM_BUCK
 		dst[b] = tmp[b];
 }
 
+static inline void apply_psqt_deltas_22_raw(const i32 (*psqt_w)[NNUE_V10_NUM_BUCKETS],
+					    i32 dst[NNUE_V10_NUM_BUCKETS],
+					    const i32 src[NNUE_V10_NUM_BUCKETS],
+					    const i32 *rem, size_t n_rem,
+					    const i32 *add, size_t n_add)
+{
+	i32 tmp[NNUE_V10_NUM_BUCKETS];
+
+	if (src) {
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			tmp[b] = src[b];
+	} else {
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			tmp[b] = 0;
+	}
+	for (size_t k = 0; k < n_rem; k++) {
+		const i32 *p = psqt_w[rem[k]];
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			tmp[b] -= p[b];
+	}
+	for (size_t k = 0; k < n_add; k++) {
+		const i32 *p = psqt_w[add[k]];
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			tmp[b] += p[b];
+	}
+	for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+		dst[b] = tmp[b];
+}
+
 void nnue_refresh(const struct nnue_net *net, struct nnue_accumulator *acc, const struct gamestate *state)
 {
 	i32 feats[NNUE_MAX_ACTIVE];
 
+	if (net->arch == NNUE_ARCH_V10) {
+		for (int p = 0; p < 2; p++) {
+			size_t count = nnue_extract_v3_global_features(state, p, feats);
+			apply_ft_deltas_384_i8_raw(net->v10.ft_weight, acc->v4[p], net->v10.ft_bias, nullptr, 0, feats, count);
+			apply_psqt_deltas_22_raw(net->v10.psqt_weight, acc->psqt[p], nullptr, nullptr, 0, feats, count);
+		}
+		return;
+	}
+	if (net->arch == NNUE_ARCH_V10S) {
+		for (int p = 0; p < 2; p++) {
+			size_t count = nnue_extract_v3_global_features(state, p, feats);
+			apply_ft_deltas_256_i8_raw(net->v10s.ft_weight, acc->v[p], net->v10s.ft_bias, nullptr, 0, feats, count);
+			apply_psqt_deltas_22_raw(net->v10s.psqt_weight, acc->psqt[p], nullptr, nullptr, 0, feats, count);
+		}
+		return;
+	}
+	if (net->arch == NNUE_ARCH_V9) {
+		for (int p = 0; p < 2; p++) {
+			size_t count = nnue_extract_v3_global_features(state, p, feats);
+			apply_ft_deltas_384_i8_raw(net->v9.ft_weight, acc->v4[p], net->v9.ft_bias, nullptr, 0, feats, count);
+			apply_psqt_deltas_16_raw(net->v9.psqt_weight, acc->psqt[p], nullptr, nullptr, 0, feats, count);
+		}
+		return;
+	}
+	if (net->arch == NNUE_ARCH_V9S) {
+		for (int p = 0; p < 2; p++) {
+			size_t count = nnue_extract_v3_global_features(state, p, feats);
+			apply_ft_deltas_256_i8_raw(net->v9s.ft_weight, acc->v[p], net->v9s.ft_bias, nullptr, 0, feats, count);
+			apply_psqt_deltas_16_raw(net->v9s.psqt_weight, acc->psqt[p], nullptr, nullptr, 0, feats, count);
+		}
+		return;
+	}
 	if (net->arch == NNUE_ARCH_V8) {
 		for (int p = 0; p < 2; p++) {
 			size_t count = nnue_extract_v3_global_features(state, p, feats);
@@ -2516,7 +2577,9 @@ void nnue_update(const struct nnue_net *net, struct nnue_accumulator *dst,
 			 net->arch == NNUE_ARCH_V5 || net->arch == NNUE_ARCH_V5S ||
 			 net->arch == NNUE_ARCH_V6 || net->arch == NNUE_ARCH_V6S ||
 			 net->arch == NNUE_ARCH_V7 || net->arch == NNUE_ARCH_V7S ||
-			 net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S;
+			 net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S ||
+			 net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S ||
+			 net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S;
 
 	for (int p = 0; p < 2; p++) {
 		const struct player *pu = p == 0 ? &prev->white : &prev->black;
@@ -2576,7 +2639,19 @@ void nnue_update(const struct nnue_net *net, struct nnue_accumulator *dst,
 					    rem, &n_rem, add, &n_add);
 		}
 
-		if (net->arch == NNUE_ARCH_V8) {
+		if (net->arch == NNUE_ARCH_V10) {
+			apply_ft_deltas_384_i8_raw(net->v10.ft_weight, dst->v4[p], src->v4[p], rem, n_rem, add, n_add);
+			apply_psqt_deltas_22_raw(net->v10.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
+		} else if (net->arch == NNUE_ARCH_V10S) {
+			apply_ft_deltas_256_i8_raw(net->v10s.ft_weight, dst->v[p], src->v[p], rem, n_rem, add, n_add);
+			apply_psqt_deltas_22_raw(net->v10s.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
+		} else if (net->arch == NNUE_ARCH_V9) {
+			apply_ft_deltas_384_i8_raw(net->v9.ft_weight, dst->v4[p], src->v4[p], rem, n_rem, add, n_add);
+			apply_psqt_deltas_16_raw(net->v9.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
+		} else if (net->arch == NNUE_ARCH_V9S) {
+			apply_ft_deltas_256_i8_raw(net->v9s.ft_weight, dst->v[p], src->v[p], rem, n_rem, add, n_add);
+			apply_psqt_deltas_16_raw(net->v9s.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
+		} else if (net->arch == NNUE_ARCH_V8) {
 			apply_ft_deltas_384_i8_raw(net->v8.ft_weight, dst->v4[p], src->v4[p], rem, n_rem, add, n_add);
 			apply_psqt_deltas_10_raw(net->v8.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
 		} else if (net->arch == NNUE_ARCH_V8S) {
@@ -3754,9 +3829,185 @@ static i32 eval_v8s_with_topo(const struct nnue_v8s_data *v8s,
 	return eval_v8s_head_avx512(&v8s->stacks[bucket], a0, (psqt_sum[0] - psqt_sum[1]) / 2);
 }
 
+static i32 eval_v9_with_topo(const i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_V4_FT_SIZE],
+			     const struct nnue_v4_layer_stack *stack,
+			     const i32 *pt, i32 bucket,
+			     const struct nnue_accumulator *acc,
+			     const struct gamestate *state, const struct nnue_v6_topo *topo_w)
+{
+	const __m512i zero = _mm512_setzero_si512();
+	const __m512i qa = _mm512_set1_epi16((i16)NNUE_QA);
+	alignas(64) u8 a0[NNUE_V4_L1_IN];
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	for (int p = 0; p < 2; p++) {
+		i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		size_t n_local = extract_v6_local_with_topo(state, p, &tp, local);
+
+		const i16 *src = acc->v4[p];
+		__m512i r0 = _mm512_loadu_si512((const __m512i *)(src + 0));
+		__m512i r1 = _mm512_loadu_si512((const __m512i *)(src + 32));
+		__m512i r2 = _mm512_loadu_si512((const __m512i *)(src + 64));
+		__m512i r3 = _mm512_loadu_si512((const __m512i *)(src + 96));
+		__m512i r4 = _mm512_loadu_si512((const __m512i *)(src + 128));
+		__m512i r5 = _mm512_loadu_si512((const __m512i *)(src + 160));
+		__m512i r6 = _mm512_loadu_si512((const __m512i *)(src + 192));
+		__m512i r7 = _mm512_loadu_si512((const __m512i *)(src + 224));
+		__m512i r8 = _mm512_loadu_si512((const __m512i *)(src + 256));
+		__m512i r9 = _mm512_loadu_si512((const __m512i *)(src + 288));
+		__m512i r10 = _mm512_loadu_si512((const __m512i *)(src + 320));
+		__m512i r11 = _mm512_loadu_si512((const __m512i *)(src + 352));
+		i32 ps = psqt_sum[p];
+		size_t k = 0;
+
+		for (; k + 1 < n_local; k += 2) {
+			i32 f0 = local[k], f1 = local[k + 1];
+			const i8 *c0 = ft_weight[f0];
+			const i8 *c1 = ft_weight[f1];
+			ps += pt[f0] + pt[f1];
+			r0 = _mm512_add_epi16(r0, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 0))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 0)))));
+			r1 = _mm512_add_epi16(r1, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 32))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 32)))));
+			r2 = _mm512_add_epi16(r2, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 64))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 64)))));
+			r3 = _mm512_add_epi16(r3, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 96))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 96)))));
+			r4 = _mm512_add_epi16(r4, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 128))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 128)))));
+			r5 = _mm512_add_epi16(r5, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 160))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 160)))));
+			r6 = _mm512_add_epi16(r6, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 192))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 192)))));
+			r7 = _mm512_add_epi16(r7, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 224))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 224)))));
+			r8 = _mm512_add_epi16(r8, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 256))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 256)))));
+			r9 = _mm512_add_epi16(r9, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 288))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 288)))));
+			r10 = _mm512_add_epi16(r10, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 320))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 320)))));
+			r11 = _mm512_add_epi16(r11, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 352))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 352)))));
+		}
+		for (; k < n_local; k++) {
+			i32 fi = local[k];
+			const i8 *col = ft_weight[fi];
+			ps += pt[fi];
+			r0 = _mm512_add_epi16(r0, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 0))));
+			r1 = _mm512_add_epi16(r1, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 32))));
+			r2 = _mm512_add_epi16(r2, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 64))));
+			r3 = _mm512_add_epi16(r3, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 96))));
+			r4 = _mm512_add_epi16(r4, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 128))));
+			r5 = _mm512_add_epi16(r5, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 160))));
+			r6 = _mm512_add_epi16(r6, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 192))));
+			r7 = _mm512_add_epi16(r7, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 224))));
+			r8 = _mm512_add_epi16(r8, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 256))));
+			r9 = _mm512_add_epi16(r9, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 288))));
+			r10 = _mm512_add_epi16(r10, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 320))));
+			r11 = _mm512_add_epi16(r11, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 352))));
+		}
+		psqt_sum[p] = ps;
+
+		u8 *dst = a0 + p * NNUE_V4_PAIR_OUT;
+		r0 = _mm512_min_epi16(_mm512_max_epi16(r0, zero), qa); r6 = _mm512_min_epi16(_mm512_max_epi16(r6, zero), qa);
+		r1 = _mm512_min_epi16(_mm512_max_epi16(r1, zero), qa); r7 = _mm512_min_epi16(_mm512_max_epi16(r7, zero), qa);
+		r2 = _mm512_min_epi16(_mm512_max_epi16(r2, zero), qa); r8 = _mm512_min_epi16(_mm512_max_epi16(r8, zero), qa);
+		r3 = _mm512_min_epi16(_mm512_max_epi16(r3, zero), qa); r9 = _mm512_min_epi16(_mm512_max_epi16(r9, zero), qa);
+		r4 = _mm512_min_epi16(_mm512_max_epi16(r4, zero), qa); r10 = _mm512_min_epi16(_mm512_max_epi16(r10, zero), qa);
+		r5 = _mm512_min_epi16(_mm512_max_epi16(r5, zero), qa); r11 = _mm512_min_epi16(_mm512_max_epi16(r11, zero), qa);
+		_mm256_storeu_si256((__m256i *)(dst + 0), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r0, r6), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 32), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r1, r7), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 64), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r2, r8), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 96), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r3, r9), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 128), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r4, r10), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 160), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r5, r11), 7)));
+	}
+
+	return eval_v8_head_avx512(stack, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
+static i32 eval_v9s_with_topo(const i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_FT_SIZE],
+			      const struct nnue_v5s_layer_stack *stack,
+			      const i32 *pt, i32 bucket,
+			      const struct nnue_accumulator *acc,
+			      const struct gamestate *state, const struct nnue_v6_topo *topo_w)
+{
+	const __m512i zero = _mm512_setzero_si512();
+	const __m512i qa = _mm512_set1_epi16((i16)NNUE_QA);
+	alignas(64) u8 a0[NNUE_V2_L1_IN];
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	for (int p = 0; p < 2; p++) {
+		i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		size_t n_local = extract_v6_local_with_topo(state, p, &tp, local);
+
+		const i16 *src = acc->v[p];
+		__m512i r0 = _mm512_loadu_si512((const __m512i *)(src + 0));
+		__m512i r1 = _mm512_loadu_si512((const __m512i *)(src + 32));
+		__m512i r2 = _mm512_loadu_si512((const __m512i *)(src + 64));
+		__m512i r3 = _mm512_loadu_si512((const __m512i *)(src + 96));
+		__m512i r4 = _mm512_loadu_si512((const __m512i *)(src + 128));
+		__m512i r5 = _mm512_loadu_si512((const __m512i *)(src + 160));
+		__m512i r6 = _mm512_loadu_si512((const __m512i *)(src + 192));
+		__m512i r7 = _mm512_loadu_si512((const __m512i *)(src + 224));
+		i32 ps = psqt_sum[p];
+		size_t k = 0;
+
+		for (; k + 1 < n_local; k += 2) {
+			i32 f0 = local[k], f1 = local[k + 1];
+			const i8 *c0 = ft_weight[f0];
+			const i8 *c1 = ft_weight[f1];
+			ps += pt[f0] + pt[f1];
+			r0 = _mm512_add_epi16(r0, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 0))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 0)))));
+			r1 = _mm512_add_epi16(r1, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 32))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 32)))));
+			r2 = _mm512_add_epi16(r2, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 64))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 64)))));
+			r3 = _mm512_add_epi16(r3, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 96))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 96)))));
+			r4 = _mm512_add_epi16(r4, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 128))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 128)))));
+			r5 = _mm512_add_epi16(r5, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 160))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 160)))));
+			r6 = _mm512_add_epi16(r6, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 192))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 192)))));
+			r7 = _mm512_add_epi16(r7, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 224))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 224)))));
+		}
+		for (; k < n_local; k++) {
+			i32 fi = local[k];
+			const i8 *col = ft_weight[fi];
+			ps += pt[fi];
+			r0 = _mm512_add_epi16(r0, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 0))));
+			r1 = _mm512_add_epi16(r1, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 32))));
+			r2 = _mm512_add_epi16(r2, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 64))));
+			r3 = _mm512_add_epi16(r3, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 96))));
+			r4 = _mm512_add_epi16(r4, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 128))));
+			r5 = _mm512_add_epi16(r5, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 160))));
+			r6 = _mm512_add_epi16(r6, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 192))));
+			r7 = _mm512_add_epi16(r7, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 224))));
+		}
+		psqt_sum[p] = ps;
+
+		u8 *dst = a0 + p * NNUE_V2_PAIR_OUT;
+		r0 = _mm512_min_epi16(_mm512_max_epi16(r0, zero), qa); r4 = _mm512_min_epi16(_mm512_max_epi16(r4, zero), qa);
+		r1 = _mm512_min_epi16(_mm512_max_epi16(r1, zero), qa); r5 = _mm512_min_epi16(_mm512_max_epi16(r5, zero), qa);
+		r2 = _mm512_min_epi16(_mm512_max_epi16(r2, zero), qa); r6 = _mm512_min_epi16(_mm512_max_epi16(r6, zero), qa);
+		r3 = _mm512_min_epi16(_mm512_max_epi16(r3, zero), qa); r7 = _mm512_min_epi16(_mm512_max_epi16(r7, zero), qa);
+		_mm256_storeu_si256((__m256i *)(dst + 0), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r0, r4), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 32), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r1, r5), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 64), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r2, r6), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 96), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r3, r7), 7)));
+	}
+
+	return eval_v8s_head_avx512(stack, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
 i32 nnue_eval_from_acc(const struct nnue_net *net, const struct nnue_accumulator *acc,
 		       const struct gamestate *state)
 {
+	if (net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo_state(state);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V10
+			       ? eval_v9_with_topo(net->v10.ft_weight, &net->v10.stacks[bucket],
+						   net->psqt_t.v10[bucket], bucket, acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v10s.ft_weight, &net->v10s.stacks[bucket],
+						    net->psqt_t.v10[bucket], bucket, acc, state, &topo_w);
+	}
+	if (net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo_state(state);
+		i32 bucket = nnue_v6_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V9
+			       ? eval_v9_with_topo(net->v9.ft_weight, &net->v9.stacks[bucket],
+						   net->psqt_t.v6[bucket], bucket, acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v9s.ft_weight, &net->v9s.stacks[bucket],
+						    net->psqt_t.v6[bucket], bucket, acc, state, &topo_w);
+	}
 	if (net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S) {
 		struct nnue_v7_topo topo_w = compute_v7_topo_state(state);
 		return net->arch == NNUE_ARCH_V8
@@ -4295,9 +4546,73 @@ static i32 eval_v8s_with_topo(const struct nnue_v8s_data *v8s,
 	return eval_v8s_head_avx2(&v8s->stacks[bucket], a0, (psqt_sum[0] - psqt_sum[1]) / 2);
 }
 
+static i32 eval_v9_with_topo(const i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_V4_FT_SIZE],
+			     const struct nnue_v4_layer_stack *stack,
+			     const i32 *pt, i32 bucket,
+			     const struct nnue_accumulator *acc,
+			     const struct gamestate *state, const struct nnue_v6_topo *topo_w)
+{
+	alignas(32) u8 a0[NNUE_V4_L1_IN];
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	for (int p = 0; p < 2; p++) {
+		i16 full[NNUE_V4_FT_SIZE];
+		i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		size_t n_local = extract_v6_local_with_topo(state, p, &tp, local);
+
+		apply_ft_deltas_384_i8_raw(ft_weight, full, acc->v4[p], nullptr, 0, local, n_local);
+		for (size_t k = 0; k < n_local; k++)
+			psqt_sum[p] += pt[local[k]];
+		pairwise_u8_avx2(a0 + p * NNUE_V4_PAIR_OUT, full, NNUE_V4_PAIR_OUT);
+	}
+	return eval_v8_head_avx2(stack, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
+static i32 eval_v9s_with_topo(const i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_FT_SIZE],
+			      const struct nnue_v5s_layer_stack *stack,
+			      const i32 *pt, i32 bucket,
+			      const struct nnue_accumulator *acc,
+			      const struct gamestate *state, const struct nnue_v6_topo *topo_w)
+{
+	alignas(32) u8 a0[NNUE_V2_L1_IN];
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	for (int p = 0; p < 2; p++) {
+		i16 full[NNUE_FT_SIZE];
+		i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		size_t n_local = extract_v6_local_with_topo(state, p, &tp, local);
+
+		apply_ft_deltas_256_i8_raw(ft_weight, full, acc->v[p], nullptr, 0, local, n_local);
+		for (size_t k = 0; k < n_local; k++)
+			psqt_sum[p] += pt[local[k]];
+		pairwise_u8_avx2(a0 + p * NNUE_V2_PAIR_OUT, full, NNUE_V2_PAIR_OUT);
+	}
+	return eval_v8s_head_avx2(stack, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
 i32 nnue_eval_from_acc(const struct nnue_net *net, const struct nnue_accumulator *acc,
 		       const struct gamestate *state)
 {
+	if (net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo_state(state);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V10
+			       ? eval_v9_with_topo(net->v10.ft_weight, &net->v10.stacks[bucket],
+						   net->psqt_t.v10[bucket], bucket, acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v10s.ft_weight, &net->v10s.stacks[bucket],
+						    net->psqt_t.v10[bucket], bucket, acc, state, &topo_w);
+	}
+	if (net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo_state(state);
+		i32 bucket = nnue_v6_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V9
+			       ? eval_v9_with_topo(net->v9.ft_weight, &net->v9.stacks[bucket],
+						   net->psqt_t.v6[bucket], bucket, acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v9s.ft_weight, &net->v9s.stacks[bucket],
+						    net->psqt_t.v6[bucket], bucket, acc, state, &topo_w);
+	}
 	if (net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S) {
 		struct nnue_v7_topo topo_w = compute_v7_topo_state(state);
 		return net->arch == NNUE_ARCH_V8
@@ -4813,9 +5128,85 @@ static i32 eval_v8s_with_topo(const struct nnue_v8s_data *v8s, const struct nnue
 	return eval_v8s_head_scalar(&v8s->stacks[bucket], a0, (psqt_sum[0] - psqt_sum[1]) / 2);
 }
 
+static i32 eval_v9_with_topo(const i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_V4_FT_SIZE],
+			     const struct nnue_v4_layer_stack *stack,
+			     const i32 *pt, i32 bucket,
+			     const struct nnue_accumulator *acc,
+			     const struct gamestate *state, const struct nnue_v6_topo *topo_w)
+{
+	u8 a0[NNUE_V4_L1_IN];
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	for (int p = 0; p < 2; p++) {
+		i16 full[NNUE_V4_FT_SIZE];
+		i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		size_t n_local = extract_v6_local_with_topo(state, p, &tp, local);
+
+		apply_ft_deltas_384_i8_raw(ft_weight, full, acc->v4[p], nullptr, 0, local, n_local);
+		for (size_t k = 0; k < n_local; k++)
+			psqt_sum[p] += pt[local[k]];
+
+		for (i32 i = 0; i < NNUE_V4_PAIR_OUT; i++) {
+			i32 lo = clamp_i32((i32)full[i], 0, NNUE_QA);
+			i32 hi = clamp_i32((i32)full[NNUE_V4_PAIR_OUT + i], 0, NNUE_QA);
+			a0[p * NNUE_V4_PAIR_OUT + i] = (u8)((lo * hi) >> 7);
+		}
+	}
+
+	return eval_v8_head_scalar(stack, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
+static i32 eval_v9s_with_topo(const i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_FT_SIZE],
+			      const struct nnue_v5s_layer_stack *stack,
+			      const i32 *pt, i32 bucket,
+			      const struct nnue_accumulator *acc,
+			      const struct gamestate *state, const struct nnue_v6_topo *topo_w)
+{
+	u8 a0[NNUE_V2_L1_IN];
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	for (int p = 0; p < 2; p++) {
+		i16 full[NNUE_FT_SIZE];
+		i32 local[NNUE_V6_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		size_t n_local = extract_v6_local_with_topo(state, p, &tp, local);
+
+		apply_ft_deltas_256_i8_raw(ft_weight, full, acc->v[p], nullptr, 0, local, n_local);
+		for (size_t k = 0; k < n_local; k++)
+			psqt_sum[p] += pt[local[k]];
+
+		for (i32 i = 0; i < NNUE_V2_PAIR_OUT; i++) {
+			i32 lo = clamp_i32((i32)full[i], 0, NNUE_QA);
+			i32 hi = clamp_i32((i32)full[NNUE_V2_PAIR_OUT + i], 0, NNUE_QA);
+			a0[p * NNUE_V2_PAIR_OUT + i] = (u8)((lo * hi) >> 7);
+		}
+	}
+
+	return eval_v8s_head_scalar(stack, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
 i32 nnue_eval_from_acc(const struct nnue_net *net, const struct nnue_accumulator *acc,
 		       const struct gamestate *state)
 {
+	if (net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo_state(state);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V10
+			       ? eval_v9_with_topo(net->v10.ft_weight, &net->v10.stacks[bucket],
+						   net->psqt_t.v10[bucket], bucket, acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v10s.ft_weight, &net->v10s.stacks[bucket],
+						    net->psqt_t.v10[bucket], bucket, acc, state, &topo_w);
+	}
+	if (net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo_state(state);
+		i32 bucket = nnue_v6_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V9
+			       ? eval_v9_with_topo(net->v9.ft_weight, &net->v9.stacks[bucket],
+						   net->psqt_t.v6[bucket], bucket, acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v9s.ft_weight, &net->v9s.stacks[bucket],
+						    net->psqt_t.v6[bucket], bucket, acc, state, &topo_w);
+	}
 	if (net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S) {
 		struct nnue_v7_topo topo_w = compute_v7_topo_state(state);
 		return net->arch == NNUE_ARCH_V8
@@ -4864,6 +5255,26 @@ i32 nnue_eval_v5_with_vacate(const struct nnue_net *net, const struct gamestate 
 	struct nnue_accumulator acc;
 	nnue_refresh(net, &acc, state);
 
+	if (net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo(state, &state->white, &state->black,
+							     vacate, w_tail, b_tail);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V10
+			       ? eval_v9_with_topo(net->v10.ft_weight, &net->v10.stacks[bucket],
+						   net->psqt_t.v10[bucket], bucket, &acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v10s.ft_weight, &net->v10s.stacks[bucket],
+						    net->psqt_t.v10[bucket], bucket, &acc, state, &topo_w);
+	}
+	if (net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo(state, &state->white, &state->black,
+							     vacate, w_tail, b_tail);
+		i32 bucket = nnue_v6_bucket(state, topo_w.tv_separated);
+		return net->arch == NNUE_ARCH_V9
+			       ? eval_v9_with_topo(net->v9.ft_weight, &net->v9.stacks[bucket],
+						   net->psqt_t.v6[bucket], bucket, &acc, state, &topo_w)
+			       : eval_v9s_with_topo(net->v9s.ft_weight, &net->v9s.stacks[bucket],
+						    net->psqt_t.v6[bucket], bucket, &acc, state, &topo_w);
+	}
 	if (net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S) {
 		struct nnue_v7_topo topo_w = compute_v7_topo(state, &state->white, &state->black,
 							     vacate, w_tail, b_tail);
@@ -4930,7 +5341,23 @@ void nnue_prepare_psqt(struct nnue_net *net)
 	bool ok = true;
 
 	net->ft_i8_ready = false;
-	if (net->arch == NNUE_ARCH_V8) {
+	if (net->arch == NNUE_ARCH_V10) {
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			for (i32 f = 0; f < NNUE_V6_NUM_FEATURES; f++)
+				net->psqt_t.v10[b][f] = net->v10.psqt_weight[f][b];
+	} else if (net->arch == NNUE_ARCH_V10S) {
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			for (i32 f = 0; f < NNUE_V6_NUM_FEATURES; f++)
+				net->psqt_t.v10[b][f] = net->v10s.psqt_weight[f][b];
+	} else if (net->arch == NNUE_ARCH_V9) {
+		for (i32 b = 0; b < NNUE_V6_NUM_BUCKETS; b++)
+			for (i32 f = 0; f < NNUE_V6_NUM_FEATURES; f++)
+				net->psqt_t.v6[b][f] = net->v9.psqt_weight[f][b];
+	} else if (net->arch == NNUE_ARCH_V9S) {
+		for (i32 b = 0; b < NNUE_V6_NUM_BUCKETS; b++)
+			for (i32 f = 0; f < NNUE_V6_NUM_FEATURES; f++)
+				net->psqt_t.v6[b][f] = net->v9s.psqt_weight[f][b];
+	} else if (net->arch == NNUE_ARCH_V8) {
 		for (i32 b = 0; b < NNUE_V7_NUM_BUCKETS; b++)
 			for (i32 f = 0; f < NNUE_V7_NUM_FEATURES; f++)
 				net->psqt_t.v7[b][f] = net->v8.psqt_weight[f][b];
@@ -5118,6 +5545,54 @@ bool nnue_load(struct nnue_net *net, const char *path)
 			goto done;
 		if (fread(net->v6s.stacks, sizeof(net->v6s.stacks), 1, fp) != 1)
 			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10;
+		if (fread(net->v10.ft_weight, sizeof(net->v10.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.ft_bias, sizeof(net->v10.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.psqt_weight, sizeof(net->v10.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.stacks, sizeof(net->v10.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10S;
+		if (fread(net->v10s.ft_weight, sizeof(net->v10s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.ft_bias, sizeof(net->v10s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.psqt_weight, sizeof(net->v10s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.stacks, sizeof(net->v10s.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9;
+		if (fread(net->v9.ft_weight, sizeof(net->v9.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.ft_bias, sizeof(net->v9.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.psqt_weight, sizeof(net->v9.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.stacks, sizeof(net->v9.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9S;
+		if (fread(net->v9s.ft_weight, sizeof(net->v9s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.ft_bias, sizeof(net->v9s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.psqt_weight, sizeof(net->v9s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.stacks, sizeof(net->v9s.stacks), 1, fp) != 1)
+			goto done;
 	} else if (h.num_buckets == (u32)NNUE_V7_NUM_BUCKETS &&
 		   h.magic == NNUE_V8_MAGIC && h.version == NNUE_V8_VERSION &&
 		   h.num_features == (u32)NNUE_V7_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
@@ -5129,6 +5604,54 @@ bool nnue_load(struct nnue_net *net, const char *path)
 		if (fread(net->v8.psqt_weight, sizeof(net->v8.psqt_weight), 1, fp) != 1)
 			goto done;
 		if (fread(net->v8.stacks, sizeof(net->v8.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10;
+		if (fread(net->v10.ft_weight, sizeof(net->v10.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.ft_bias, sizeof(net->v10.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.psqt_weight, sizeof(net->v10.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.stacks, sizeof(net->v10.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10S;
+		if (fread(net->v10s.ft_weight, sizeof(net->v10s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.ft_bias, sizeof(net->v10s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.psqt_weight, sizeof(net->v10s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.stacks, sizeof(net->v10s.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9;
+		if (fread(net->v9.ft_weight, sizeof(net->v9.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.ft_bias, sizeof(net->v9.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.psqt_weight, sizeof(net->v9.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.stacks, sizeof(net->v9.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9S;
+		if (fread(net->v9s.ft_weight, sizeof(net->v9s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.ft_bias, sizeof(net->v9s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.psqt_weight, sizeof(net->v9s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.stacks, sizeof(net->v9s.stacks), 1, fp) != 1)
 			goto done;
 	} else if (h.num_buckets == (u32)NNUE_V7_NUM_BUCKETS &&
 		   h.magic == NNUE_V8_MAGIC && h.version == NNUE_V8_VERSION &&
@@ -5142,6 +5665,54 @@ bool nnue_load(struct nnue_net *net, const char *path)
 			goto done;
 		if (fread(net->v8s.stacks, sizeof(net->v8s.stacks), 1, fp) != 1)
 			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10;
+		if (fread(net->v10.ft_weight, sizeof(net->v10.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.ft_bias, sizeof(net->v10.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.psqt_weight, sizeof(net->v10.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.stacks, sizeof(net->v10.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10S;
+		if (fread(net->v10s.ft_weight, sizeof(net->v10s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.ft_bias, sizeof(net->v10s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.psqt_weight, sizeof(net->v10s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.stacks, sizeof(net->v10s.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9;
+		if (fread(net->v9.ft_weight, sizeof(net->v9.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.ft_bias, sizeof(net->v9.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.psqt_weight, sizeof(net->v9.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.stacks, sizeof(net->v9.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9S;
+		if (fread(net->v9s.ft_weight, sizeof(net->v9s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.ft_bias, sizeof(net->v9s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.psqt_weight, sizeof(net->v9s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.stacks, sizeof(net->v9s.stacks), 1, fp) != 1)
+			goto done;
 	} else if (h.num_buckets == (u32)NNUE_V7_NUM_BUCKETS &&
 		   h.magic == NNUE_V7_MAGIC && h.version == NNUE_V7_VERSION &&
 		   h.num_features == (u32)NNUE_V7_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
@@ -5153,6 +5724,54 @@ bool nnue_load(struct nnue_net *net, const char *path)
 		if (fread(net->v7.psqt_weight, sizeof(net->v7.psqt_weight), 1, fp) != 1)
 			goto done;
 		if (fread(net->v7.stacks, sizeof(net->v7.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10;
+		if (fread(net->v10.ft_weight, sizeof(net->v10.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.ft_bias, sizeof(net->v10.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.psqt_weight, sizeof(net->v10.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10.stacks, sizeof(net->v10.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+		   h.magic == NNUE_V10_MAGIC && h.version == NNUE_V10_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V10S;
+		if (fread(net->v10s.ft_weight, sizeof(net->v10s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.ft_bias, sizeof(net->v10s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.psqt_weight, sizeof(net->v10s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v10s.stacks, sizeof(net->v10s.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_V4_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9;
+		if (fread(net->v9.ft_weight, sizeof(net->v9.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.ft_bias, sizeof(net->v9.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.psqt_weight, sizeof(net->v9.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9.stacks, sizeof(net->v9.stacks), 1, fp) != 1)
+			goto done;
+	} else if (h.num_buckets == (u32)NNUE_V6_NUM_BUCKETS &&
+		   h.magic == NNUE_V9_MAGIC && h.version == NNUE_V9_VERSION &&
+		   h.num_features == (u32)NNUE_V6_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE) {
+		net->arch = NNUE_ARCH_V9S;
+		if (fread(net->v9s.ft_weight, sizeof(net->v9s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.ft_bias, sizeof(net->v9s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.psqt_weight, sizeof(net->v9s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v9s.stacks, sizeof(net->v9s.stacks), 1, fp) != 1)
 			goto done;
 	} else if (h.num_buckets == (u32)NNUE_V7_NUM_BUCKETS &&
 		   h.magic == NNUE_V7_MAGIC && h.version == NNUE_V7_VERSION &&
