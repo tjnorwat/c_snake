@@ -41,7 +41,8 @@ int main(int argc, char **argv)
 	    net->arch == NNUE_ARCH_V7 || net->arch == NNUE_ARCH_V7S ||
 	    net->arch == NNUE_ARCH_V8 || net->arch == NNUE_ARCH_V8S ||
 	    net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S ||
-	    net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S) {
+	    net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S ||
+	    net->arch == NNUE_ARCH_V11S || net->arch == NNUE_ARCH_V12S) {
 		struct train_record_v2 rec;
 
 		while (done < max_count && fread(&rec, sizeof(rec), 1, fp) == 1) {

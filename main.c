@@ -9,7 +9,7 @@
 #include "nnue.h"
 #include "server.h"
 
-static const char DEFAULT_NNUE_PATH[] = "data/nnue_v6_256_g12w_l74.bin";
+static const char DEFAULT_NNUE_PATH[] = "data/nnue_v12_256_g13all_l74.bin";
 
 static void print_usage(const char *prog)
 {

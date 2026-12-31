@@ -42,6 +42,10 @@ constexpr u32 NNUE_V9_MAGIC = 0x394E4E53u; /* "SNN9" little-endian */
 constexpr u32 NNUE_V9_VERSION = 9u;
 constexpr u32 NNUE_V10_MAGIC = 0x30314E53u; /* "SN10" little-endian */
 constexpr u32 NNUE_V10_VERSION = 10u;
+constexpr u32 NNUE_V11_MAGIC = 0x31314E53u; /* "SN11" little-endian */
+constexpr u32 NNUE_V11_VERSION = 11u;
+constexpr u32 NNUE_V12_MAGIC = 0x32314E53u; /* "SN12" little-endian */
+constexpr u32 NNUE_V12_VERSION = 12u;
 
 /* Global feature offsets per perspective ("us" vs "them") — shared by v1 and v2. */
 constexpr i32 NNUE_PLANE_US_HEAD = 0;
@@ -224,6 +228,32 @@ constexpr i32 NNUE_V7_NUM_FEATURES = NNUE_V7_THEM_CHAMBER_TAIL + 1;
 
 static_assert(NNUE_V7_NUM_FEATURES == 1285);
 
+/* SN12: SNN6 (0..1231) + incremental tail planes + leaf tail rel + 7x7/global vacate planes. */
+constexpr i32 NNUE_V12_US_TAIL = NNUE_V6_NUM_FEATURES;                 /* 121 (incremental) */
+constexpr i32 NNUE_V12_THEM_TAIL = NNUE_V12_US_TAIL + SQUARE_NB;       /* 121 (incremental) */
+constexpr i32 NNUE_V12_OWN_TAIL_DX = NNUE_V12_THEM_TAIL + SQUARE_NB;   /* 21: [-10,10] */
+constexpr i32 NNUE_V12_OWN_TAIL_DY = NNUE_V12_OWN_TAIL_DX + 21;        /* 21: [-10,10] */
+constexpr i32 NNUE_V12_OWN_TAIL_DIST = NNUE_V12_OWN_TAIL_DY + 21;      /* 21: [0,20] */
+constexpr i32 NNUE_V12_OPP_TAIL_DX = NNUE_V12_OWN_TAIL_DIST + 21;      /* 21: [-10,10] */
+constexpr i32 NNUE_V12_OPP_TAIL_DY = NNUE_V12_OPP_TAIL_DX + 21;        /* 21: [-10,10] */
+constexpr i32 NNUE_V12_OPP_TAIL_DIST = NNUE_V12_OPP_TAIL_DY + 21;      /* 21: [0,20] */
+constexpr i32 NNUE_V12_WIN_VAC_EQ1 = NNUE_V12_OPP_TAIL_DIST + 21;      /* 49: vac == 1 */
+constexpr i32 NNUE_V12_WIN_VAC_LE4 = NNUE_V12_WIN_VAC_EQ1 + NNUE_V2_WIN_CELLS;   /* 49: 1..4 */
+constexpr i32 NNUE_V12_WIN_VAC_LE10 = NNUE_V12_WIN_VAC_LE4 + NNUE_V2_WIN_CELLS;  /* 49: 1..10 */
+constexpr i32 NNUE_V12_WIN_VAC_LE20 = NNUE_V12_WIN_VAC_LE10 + NNUE_V2_WIN_CELLS; /* 49: 1..20 */
+constexpr i32 NNUE_V12_US_VAC_LE4 = NNUE_V12_WIN_VAC_LE20 + NNUE_V2_WIN_CELLS;   /* 121 */
+constexpr i32 NNUE_V12_THEM_VAC_LE4 = NNUE_V12_US_VAC_LE4 + SQUARE_NB;           /* 121 */
+constexpr i32 NNUE_V12_US_VAC_LE10 = NNUE_V12_THEM_VAC_LE4 + SQUARE_NB;          /* 121 */
+constexpr i32 NNUE_V12_THEM_VAC_LE10 = NNUE_V12_US_VAC_LE10 + SQUARE_NB;         /* 121 */
+constexpr i32 NNUE_V12_NUM_FEATURES = NNUE_V12_THEM_VAC_LE10 + SQUARE_NB;
+
+static_assert(NNUE_V12_OWN_TAIL_DX == 1474);
+static_assert(NNUE_V12_WIN_VAC_EQ1 == 1600);
+static_assert(NNUE_V12_US_VAC_LE4 == 1796);
+static_assert(NNUE_V12_NUM_FEATURES == 2280);
+
+constexpr i32 NNUE_V12_MAX_LOCAL_ACTIVE = 512;
+
 constexpr i32 NNUE_MAX_ACTIVE = 320;
 constexpr i32 NNUE_V2_MAX_LOCAL_ACTIVE = 128;
 constexpr i32 NNUE_V3_MAX_LOCAL_ACTIVE = 192;
@@ -244,6 +274,10 @@ constexpr i32 NNUE_L1_SIZE = 32;
 constexpr i32 NNUE_L2_SIZE = 32;
 constexpr i32 NNUE_V4_L2_IN = NNUE_L1_SIZE * 2;        /* CReLU + SqrCReLU: 64 */
 constexpr i32 NNUE_V4_L3_IN = NNUE_L1_SIZE + NNUE_L2_SIZE; /* h1 skip + h2: 64 */
+constexpr i32 NNUE_V11_L1_SIZE = 64;
+constexpr i32 NNUE_V11_L2_SIZE = 64;
+constexpr i32 NNUE_V11_L2_IN = NNUE_V11_L1_SIZE * 2;           /* CReLU + SqrCReLU: 128 */
+constexpr i32 NNUE_V11_L3_IN = NNUE_V11_L1_SIZE + NNUE_V11_L2_SIZE; /* h1 skip + h2: 128 */
 constexpr i32 NNUE_NUM_BUCKETS = 8;
 constexpr i32 NNUE_V6_NUM_BUCKETS = 16; /* 8 total-len bins x {connected, tv_separated} */
 constexpr i32 NNUE_V7_NUM_BUCKETS = 10; /* 8 connected len bins + 2 separated bins (<46, >=46) */
@@ -282,6 +316,8 @@ enum nnue_arch : u8 {
 	NNUE_ARCH_V9S = 14,/* SNN6 feats, FT=256 i8, u8 L1 dpbusd, 16 buckets */
 	NNUE_ARCH_V10 = 15,/* SNN6 feats, FT=384 i8, u8 L1 dpbusd, 22 buckets */
 	NNUE_ARCH_V10S = 16,/* SNN6 feats, FT=256 i8, u8 L1 dpbusd, 22 buckets */
+	NNUE_ARCH_V11S = 17,/* SNN6 feats, FT=256 i8, u8 L1=64/L2=64 dpbusd, 16 buckets */
+	NNUE_ARCH_V12S = 18,/* SNN6 + tail/vacate planes (2280), FT=256 i8, u8 L1=32 dpbusd, 16 buckets */
 };
 
 struct nnue_header {
@@ -452,6 +488,31 @@ struct nnue_v10s_data {
 	alignas(64) struct nnue_v5s_layer_stack stacks[NNUE_V10_NUM_BUCKETS];
 };
 
+struct nnue_v11s_layer_stack {
+	i8 l1_weight[NNUE_V11_L1_SIZE][NNUE_V2_L1_IN];
+	i32 l1_bias[NNUE_V11_L1_SIZE];
+	i8 l2_weight[NNUE_V11_L2_SIZE][NNUE_V11_L2_IN];
+	i32 l2_bias[NNUE_V11_L2_SIZE];
+	i8 l3_weight[NNUE_V11_L3_IN];
+	i32 l3_bias;
+};
+
+static_assert(sizeof(struct nnue_v11s_layer_stack) == 25220);
+
+struct nnue_v11s_data {
+	alignas(64) i8 ft_weight[NNUE_V6_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V6_NUM_FEATURES][NNUE_V6_NUM_BUCKETS];
+	alignas(64) struct nnue_v11s_layer_stack stacks[NNUE_V6_NUM_BUCKETS];
+};
+
+struct nnue_v12s_data {
+	alignas(64) i8 ft_weight[NNUE_V12_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V12_NUM_FEATURES][NNUE_V6_NUM_BUCKETS];
+	alignas(64) struct nnue_v5s_layer_stack stacks[NNUE_V6_NUM_BUCKETS];
+};
+
 struct nnue_net {
 	enum nnue_arch arch;
 	union {
@@ -471,12 +532,15 @@ struct nnue_net {
 		struct nnue_v9s_data v9s;
 		struct nnue_v10_data v10;
 		struct nnue_v10s_data v10s;
+		struct nnue_v11s_data v11s;
+		struct nnue_v12s_data v12s;
 	};
-	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN10). */
+	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN12). */
 	union {
 		alignas(64) i32 v6[NNUE_V6_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 		alignas(64) i32 v7[NNUE_V7_NUM_BUCKETS][NNUE_V7_NUM_FEATURES];
 		alignas(64) i32 v10[NNUE_V10_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
+		alignas(64) i32 v12[NNUE_V6_NUM_BUCKETS][NNUE_V12_NUM_FEATURES];
 	} psqt_t;
 	/* Runtime-only i8 copy of FT weights ([-128,127]) for half-bandwidth AVX-512BW loads (SNN6/SNN7). */
 	union {
@@ -486,6 +550,7 @@ struct nnue_net {
 		alignas(64) i8 v7s[NNUE_V7_NUM_FEATURES][NNUE_FT_SIZE];
 	} ft_i8;
 	bool ft_i8_ready;
+	bool v12_ft_le63;
 };
 
 struct nnue_accumulator {

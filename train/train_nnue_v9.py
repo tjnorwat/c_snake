@@ -35,8 +35,14 @@ NNUE_V9_MAGIC = 0x394E4E53   # "SNN9"
 NNUE_V9_VERSION = 9
 NNUE_V10_MAGIC = 0x30314E53  # "SN10"
 NNUE_V10_VERSION = 10
+NNUE_V11_MAGIC = 0x31314E53  # "SN11" (L1=64, L2=64, 16 buckets)
+NNUE_V11_VERSION = 11
 V10_LEN_BINS = 11
 V10_NUM_BUCKETS = V10_LEN_BINS * 2  # 22: 11 total-len bins x {conn, sep}
+V11_L1_SIZE = 64
+V11_L2_SIZE = 64
+V11_L2_IN = V11_L1_SIZE * 2
+V11_L3_IN = V11_L1_SIZE + V11_L2_SIZE
 
 
 def buckets_for_arch_np(w_len: np.ndarray, b_len: np.ndarray, tv_sep: np.ndarray, arch: str) -> np.ndarray:
@@ -48,7 +54,7 @@ def buckets_for_arch_np(w_len: np.ndarray, b_len: np.ndarray, tv_sep: np.ndarray
     return np.where(tv_sep, NUM_BUCKETS + lb, lb).astype(np.int64)
 
 
-def quantize_v9_state_dict(sd: dict[str, np.ndarray], num_buckets: int) -> dict[str, np.ndarray]:
+def quantize_v9_state_dict(sd: dict[str, np.ndarray], num_buckets: int, l3_in: int = V4_L3_IN) -> dict[str, np.ndarray]:
     ft_w = np.rint(sd["ft.weight"].T * QA).clip(-FT_QMAX, FT_QMAX).astype("<i1")
     ft_b = np.rint(sd["ft.bias"] * QA).clip(-32768, 32767).astype("<i2")
     psqt_max = int(PSQT_CLAMP * QA * QB)
@@ -59,24 +65,30 @@ def quantize_v9_state_dict(sd: dict[str, np.ndarray], num_buckets: int) -> dict[
         q[f"l1_b_{k}"] = np.rint(sd[f"l1.{k}.bias"] * (QA * QB)).astype("<i4")
         q[f"l2_w_{k}"] = np.rint(sd[f"l2.{k}.weight"] * QB).clip(-127, 127).astype("<i1")
         q[f"l2_b_{k}"] = np.rint(sd[f"l2.{k}.bias"] * (QA * QB)).astype("<i4")
-        q[f"l3_w_{k}"] = np.rint(sd[f"l3.{k}.weight"].reshape(V4_L3_IN) * QB).clip(-127, 127).astype("<i1")
+        q[f"l3_w_{k}"] = np.rint(sd[f"l3.{k}.weight"].reshape(l3_in) * QB).clip(-127, 127).astype("<i1")
         q[f"l3_b_{k}"] = np.rint(sd[f"l3.{k}.bias"].reshape(1) * (QA * QB)).astype("<i4")
     return q
 
 
 def write_snn_v9(path: Path, q: dict[str, np.ndarray], ft_size: int, arch: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    magic = NNUE_V10_MAGIC if arch == "v10" else NNUE_V9_MAGIC
-    version = NNUE_V10_VERSION if arch == "v10" else NNUE_V9_VERSION
-    num_buckets = V10_NUM_BUCKETS if arch == "v10" else V6_NUM_BUCKETS
+    if arch == "v11":
+        magic, version, num_buckets = NNUE_V11_MAGIC, NNUE_V11_VERSION, V6_NUM_BUCKETS
+        l1_size, l2_size = V11_L1_SIZE, V11_L2_SIZE
+    elif arch == "v10":
+        magic, version, num_buckets = NNUE_V10_MAGIC, NNUE_V10_VERSION, V10_NUM_BUCKETS
+        l1_size, l2_size = L1_SIZE, L2_SIZE
+    else:
+        magic, version, num_buckets = NNUE_V9_MAGIC, NNUE_V9_VERSION, V6_NUM_BUCKETS
+        l1_size, l2_size = L1_SIZE, L2_SIZE
     header = struct.pack(
         "<10I",
         magic,
         version,
         V6_NUM_FEATURES,
         ft_size,
-        L1_SIZE,
-        L2_SIZE,
+        l1_size,
+        l2_size,
         num_buckets,
         QA,
         QB,
@@ -166,7 +178,7 @@ def verify_c_parity_v9(
     )
     c_scores = np.array([int(line) for line in proc.stdout.strip().splitlines()], dtype=np.int32)
     max_diff = int(np.max(np.abs(py_scores - c_scores))) if len(c_scores) else 0
-    tag = f"{'SN10' if arch == 'v10' else 'SNN9'}-{ft_size}"
+    tag = f"{'SN11' if arch == 'v11' else ('SN10' if arch == 'v10' else 'SNN9')}-{ft_size}"
     print(f"{tag} parity check ({len(c_scores)} positions): max_abs_diff={max_diff}")
     if len(c_scores) != len(py_scores) or max_diff != 0:
         raise RuntimeError(
@@ -176,7 +188,7 @@ def verify_c_parity_v9(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train SNN9 (16b) or SN10 (22b) with i8 FT + u8 dpbusd L1.")
-    ap.add_argument("--arch", default="v9", choices=["v9", "v10"])
+    ap.add_argument("--arch", default="v9", choices=["v9", "v10", "v11"])
     ap.add_argument("--data", type=Path, nargs="+", required=True, help="TRV2 (192-byte) selfplay files")
     ap.add_argument("--data-weights", type=float, nargs="*", default=None)
     ap.add_argument("--file-lambdas", type=float, nargs="*", default=None)
@@ -209,10 +221,16 @@ def main() -> None:
     len_bins = V10_LEN_BINS if arch == "v10" else NUM_BUCKETS
     num_buckets = V10_NUM_BUCKETS if arch == "v10" else V6_NUM_BUCKETS
     ft_size = args.ft_size
+    if arch == "v11" and ft_size != 256:
+        raise SystemExit("--arch v11 (SN11s) currently supports --ft-size 256 only")
+    l1_size = V11_L1_SIZE if arch == "v11" else L1_SIZE
+    l2_size = V11_L2_SIZE if arch == "v11" else L2_SIZE
+    l2_in = V11_L2_IN if arch == "v11" else V4_L2_IN
+    l3_in = V11_L3_IN if arch == "v11" else V4_L3_IN
     pair_out = ft_size // 2
     l1_in = pair_out * 2
     pair_scale = (QA * QA) / 128.0
-    tag = f"{'SN10' if arch == 'v10' else 'SNN9'}-{ft_size}"
+    tag = f"{'SN11' if arch == 'v11' else ('SN10' if arch == 'v10' else 'SNN9')}-{ft_size}"
 
     class SnakeNNUEv9(nn.Module):
         def __init__(self) -> None:
@@ -221,9 +239,9 @@ def main() -> None:
             nn.init.uniform_(self.ft.bias, 0.05, 0.25)
             self.psqt = nn.Linear(V6_NUM_FEATURES, num_buckets, bias=False)
             nn.init.zeros_(self.psqt.weight)
-            self.l1 = nn.ModuleList([nn.Linear(l1_in, L1_SIZE) for _ in range(num_buckets)])
-            self.l2 = nn.ModuleList([nn.Linear(V4_L2_IN, L2_SIZE) for _ in range(num_buckets)])
-            self.l3 = nn.ModuleList([nn.Linear(V4_L3_IN, 1) for _ in range(num_buckets)])
+            self.l1 = nn.ModuleList([nn.Linear(l1_in, l1_size) for _ in range(num_buckets)])
+            self.l2 = nn.ModuleList([nn.Linear(l2_in, l2_size) for _ in range(num_buckets)])
+            self.l3 = nn.ModuleList([nn.Linear(l3_in, 1) for _ in range(num_buckets)])
 
         def forward(self, x_w: torch.Tensor, x_b: torch.Tensor, buckets: torch.Tensor) -> torch.Tensor:
             aw = torch.clamp(self.ft(x_w), 0.0, 1.0)
@@ -359,7 +377,7 @@ def main() -> None:
     t0 = time.monotonic()
 
     def remap_bucket(bk_v6_t: torch.Tensor, gpu_ds: dict, idx_t: torch.Tensor) -> torch.Tensor:
-        if arch == "v9":
+        if arch != "v10":
             return bk_v6_t
         tot_b = gpu_ds["w_len"][idx_t].to(torch.int64) + gpu_ds["b_len"][idx_t].to(torch.int64)
         lb_b = ((tot_b - 6) // 8).clamp(0, V10_LEN_BINS - 1)
@@ -456,7 +474,7 @@ def main() -> None:
     )
 
     sd_np = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
-    q = quantize_v9_state_dict(sd_np, num_buckets)
+    q = quantize_v9_state_dict(sd_np, num_buckets, l3_in=l3_in)
     write_snn_v9(args.out_bin, q, ft_size, arch)
     print(f"exported {args.out_bin} ({args.out_bin.stat().st_size} bytes)")
 
