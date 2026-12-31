@@ -302,31 +302,35 @@ def main() -> None:
         f"eg_boost={args.endgame_boost} eg_lam={args.endgame_lambda}"
     )
 
-    tr_tot_t = train_gpu["w_len"].to(torch.int64) + train_gpu["b_len"].to(torch.int64)
-    va_tot_t = val_gpu["w_len"].to(torch.int64) + val_gpu["b_len"].to(torch.int64)
-    tr_lb_t = ((tr_tot_t - 6) // 8).clamp(0, len_bins - 1)
-    va_lb_t = ((va_tot_t - 6) // 8).clamp(0, len_bins - 1)
-    train_bk_t = torch.where(train_gpu["topo"][17], len_bins + tr_lb_t, tr_lb_t)
-    val_bk_t = torch.where(val_gpu["topo"][17], len_bins + va_lb_t, va_lb_t)
-    bk_counts_t = torch.bincount(train_bk_t, minlength=num_buckets)
+    tr_tot_t = train_gpu["w_len"].to(torch.int16) + train_gpu["b_len"].to(torch.int16)
+    tr_lb_t = ((tr_tot_t - 6) // 8).clamp_(0, len_bins - 1).to(torch.uint8)
+    train_bk_t = torch.where(train_gpu["topo"][17], tr_lb_t + len_bins, tr_lb_t)
+    del tr_lb_t
+    bk_counts_t = torch.bincount(train_bk_t.to(torch.int64), minlength=num_buckets)
     print(f"  train {num_buckets}-bucket counts (conn 0..{len_bins-1}, sep {len_bins}..{num_buckets-1}):", bk_counts_t.tolist())
 
     if args.endgame_lambda is not None:
         eg_mask_tr = tr_tot_t >= args.endgame_min_len
-        eg_mask_va = va_tot_t >= args.endgame_min_len
         eg_lam_f = float(args.endgame_lambda)
         train_lam_t = torch.where(eg_mask_tr, torch.minimum(train_lam_t, torch.full_like(train_lam_t, eg_lam_f)), train_lam_t)
+        va_tot_t = val_gpu["w_len"].to(torch.int16) + val_gpu["b_len"].to(torch.int16)
+        eg_mask_va = va_tot_t >= args.endgame_min_len
         val_lam_t = torch.where(eg_mask_va, torch.minimum(val_lam_t, torch.full_like(val_lam_t, eg_lam_f)), val_lam_t)
         print(f"  capped lambda<={eg_lam_f:.2f} on {int(eg_mask_tr.sum().item()):,} train / {int(eg_mask_va.sum().item()):,} val positions (w+b>={args.endgame_min_len})")
+        del eg_mask_tr, va_tot_t, eg_mask_va
 
     sample_w_t = st.pop("train_fw_t")
     if args.bucket_power > 0.0:
         bk_f = bk_counts_t.to(torch.float64)
         w_bk_t = torch.where(bk_counts_t > 0, bk_f.pow(-args.bucket_power), torch.zeros_like(bk_f))
-        sample_w_t.mul_(w_bk_t[train_bk_t])
+        for _s in range(0, n_train, 8_000_000):
+            _e = min(n_train, _s + 8_000_000)
+            sample_w_t[_s:_e].mul_(w_bk_t[train_bk_t[_s:_e].to(torch.int64)])
+        del w_bk_t
     if args.endgame_boost != 1.0:
         eg_mult = torch.where(tr_tot_t >= args.endgame_min_len, float(args.endgame_boost), 1.0).to(torch.float64)
         sample_w_t.mul_(eg_mult)
+        del eg_mult
     use_weighted = (args.bucket_power > 0.0) or (len(set(d_weights)) > 1) or (args.endgame_boost != 1.0)
     sample_cdf = None
     if use_weighted:
@@ -336,7 +340,7 @@ def main() -> None:
         sample_cdf = sample_w_t
     else:
         del sample_w_t
-    del tr_tot_t, va_tot_t, tr_lb_t, va_lb_t, train_bk_t, val_bk_t, st
+    del tr_tot_t, train_bk_t, st
     torch.cuda.empty_cache()
 
     gpu_enc = V6GpuEncoder(device, torch)
@@ -365,14 +369,18 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         model.train()
         if sample_cdf is not None:
-            u = torch.rand(n_train, dtype=torch.float64, device=device)
-            order_t = torch.searchsorted(sample_cdf, u).clamp_(0, n_train - 1)
+            order_t = torch.empty(n_train, dtype=torch.int32, device=device)
+            for _s in range(0, n_train, 8_000_000):
+                _e = min(n_train, _s + 8_000_000)
+                _u = torch.rand(_e - _s, dtype=torch.float64, device=device)
+                order_t[_s:_e].copy_(torch.searchsorted(sample_cdf, _u).clamp_(0, n_train - 1).to(torch.int32))
+            del _u
         else:
             order_t = torch.randperm(n_train, device=device)
         loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
 
         for start in range(0, n_train, args.batch_size):
-            idx_t = order_t[start : start + args.batch_size]
+            idx_t = order_t[start : start + args.batch_size].to(torch.int64)
             bsz = idx_t.shape[0]
             syms_t = torch.randint(0, 8, (bsz,), device=device)
             swaps_t = torch.rand((bsz,), device=device) < 0.5

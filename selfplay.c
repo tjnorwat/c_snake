@@ -367,8 +367,8 @@ int main(int argc, char **argv)
 
 			total_nodes += nodes_w + nodes_b;
 
-			/* Label score using the primary evaluator (white's view) when alternating colors. */
-			i32 label_score = swap_colors ? -b_score : w_score;
+			/* sim_pick_move() already returns white's view for side==1. */
+			i32 label_score = swap_colors ? b_score : w_score;
 
 			/* Record only non-exploratory states at or above record_min_len so labels stay clean. */
 			if (!w_rand && !b_rand && cur_max_len >= cfg.record_min_len) {
