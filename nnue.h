@@ -46,6 +46,10 @@ constexpr u32 NNUE_V11_MAGIC = 0x31314E53u; /* "SN11" little-endian */
 constexpr u32 NNUE_V11_VERSION = 11u;
 constexpr u32 NNUE_V12_MAGIC = 0x32314E53u; /* "SN12" little-endian */
 constexpr u32 NNUE_V12_VERSION = 12u;
+constexpr u32 NNUE_V13_MAGIC = 0x33314E53u; /* "SN13" little-endian */
+constexpr u32 NNUE_V13_VERSION = 13u;
+constexpr u32 NNUE_V14_MAGIC = 0x34314E53u; /* "SN14" little-endian */
+constexpr u32 NNUE_V14_VERSION = 14u;
 
 /* Global feature offsets per perspective ("us" vs "them") — shared by v1 and v2. */
 constexpr i32 NNUE_PLANE_US_HEAD = 0;
@@ -318,6 +322,8 @@ enum nnue_arch : u8 {
 	NNUE_ARCH_V10S = 16,/* SNN6 feats, FT=256 i8, u8 L1 dpbusd, 22 buckets */
 	NNUE_ARCH_V11S = 17,/* SNN6 feats, FT=256 i8, u8 L1=64/L2=64 dpbusd, 16 buckets */
 	NNUE_ARCH_V12S = 18,/* SNN6 + tail/vacate planes (2280), FT=256 i8, u8 L1=32 dpbusd, 16 buckets */
+	NNUE_ARCH_V13S = 19,/* SN12 feats (2280), FT=256 i8, u8 L1=64/L2=64 dpbusd, 16 buckets */
+	NNUE_ARCH_V14S = 20,/* SN12 feats (2280), FT=256 i8, u8 L1=64/L2=64 dpbusd, 22 buckets */
 };
 
 struct nnue_header {
@@ -513,6 +519,20 @@ struct nnue_v12s_data {
 	alignas(64) struct nnue_v5s_layer_stack stacks[NNUE_V6_NUM_BUCKETS];
 };
 
+struct nnue_v13s_data {
+	alignas(64) i8 ft_weight[NNUE_V12_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V12_NUM_FEATURES][NNUE_V6_NUM_BUCKETS];
+	alignas(64) struct nnue_v11s_layer_stack stacks[NNUE_V6_NUM_BUCKETS];
+};
+
+struct nnue_v14s_data {
+	alignas(64) i8 ft_weight[NNUE_V12_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V12_NUM_FEATURES][NNUE_V10_NUM_BUCKETS];
+	alignas(64) struct nnue_v11s_layer_stack stacks[NNUE_V10_NUM_BUCKETS];
+};
+
 struct nnue_net {
 	enum nnue_arch arch;
 	union {
@@ -534,13 +554,16 @@ struct nnue_net {
 		struct nnue_v10s_data v10s;
 		struct nnue_v11s_data v11s;
 		struct nnue_v12s_data v12s;
+		struct nnue_v13s_data v13s;
+		struct nnue_v14s_data v14s;
 	};
-	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN12). */
+	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN14). */
 	union {
 		alignas(64) i32 v6[NNUE_V6_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 		alignas(64) i32 v7[NNUE_V7_NUM_BUCKETS][NNUE_V7_NUM_FEATURES];
 		alignas(64) i32 v10[NNUE_V10_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 		alignas(64) i32 v12[NNUE_V6_NUM_BUCKETS][NNUE_V12_NUM_FEATURES];
+		alignas(64) i32 v14[NNUE_V10_NUM_BUCKETS][NNUE_V12_NUM_FEATURES];
 	} psqt_t;
 	/* Runtime-only i8 copy of FT weights ([-128,127]) for half-bandwidth AVX-512BW loads (SNN6/SNN7). */
 	union {

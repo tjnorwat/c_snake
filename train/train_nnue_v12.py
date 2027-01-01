@@ -43,9 +43,20 @@ from train_nnue_v6 import (
 )
 from train_nnue_v9 import eval_v9_quantized_np
 
-# Must match nnue.h SN12 constants exactly.
+# Must match nnue.h SN12/SN13/SN14 constants exactly.
 NNUE_V12_MAGIC = 0x32314E53  # "SN12"
 NNUE_V12_VERSION = 12
+NNUE_V13_MAGIC = 0x33314E53  # "SN13"
+NNUE_V13_VERSION = 13
+NNUE_V14_MAGIC = 0x34314E53  # "SN14"
+NNUE_V14_VERSION = 14
+V14_LEN_BINS = 11
+V14_NUM_BUCKETS = V14_LEN_BINS * 2  # 22
+V12_ARCH_SPECS = {
+    "sn12": (NNUE_V12_MAGIC, NNUE_V12_VERSION, 32, 32, V6_NUM_BUCKETS, NUM_BUCKETS, "SN12-256"),
+    "sn13": (NNUE_V13_MAGIC, NNUE_V13_VERSION, 64, 64, V6_NUM_BUCKETS, NUM_BUCKETS, "SN13-256"),
+    "sn14": (NNUE_V14_MAGIC, NNUE_V14_VERSION, 64, 64, V14_NUM_BUCKETS, V14_LEN_BINS, "SN14-256"),
+}
 V12_FT_CLAMP = 0.40
 V12_FT_QMAX = 50  # 640 * 50 + 508 = 32508 < INT16_MAX
 
@@ -150,9 +161,15 @@ def _vac_worker(task: tuple[str, str]) -> tuple[str, bool, float, int]:
     return p.name, hit, time.monotonic() - t0, n
 
 
-def encode_batch_v12_np(recs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Exact numpy reference matching nnue.c V12S feature extraction."""
+def encode_batch_v12_np(
+    recs: np.ndarray, num_buckets: int = V6_NUM_BUCKETS
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact numpy reference matching nnue.c V12S/V13S/V14S feature extraction."""
     xw6, xb6, buckets, outcome, score = encode_batch_v6_np(recs)
+    if num_buckets == V14_NUM_BUCKETS:
+        tot = recs["white_len"].astype(np.int32) + recs["black_len"].astype(np.int32)
+        lb = np.clip((tot - 6) // 8, 0, V14_LEN_BINS - 1)
+        buckets = np.where(buckets >= NUM_BUCKETS, lb + V14_LEN_BINS, lb)
     n = len(recs)
     xw = np.zeros((n, V12_NUM_FEATURES), dtype=np.float32)
     xb = np.zeros((n, V12_NUM_FEATURES), dtype=np.float32)
@@ -227,33 +244,45 @@ def encode_batch_v12_np(recs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
     return xw, xb, buckets, outcome, score
 
 
-def quantize_v12_state_dict(sd: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+def quantize_v12_state_dict(
+    sd: dict[str, np.ndarray],
+    num_buckets: int = V6_NUM_BUCKETS,
+    l3_in: int = V4_L3_IN,
+) -> dict[str, np.ndarray]:
     ft_w = np.rint(sd["ft.weight"].T * QA).clip(-V12_FT_QMAX, V12_FT_QMAX).astype("<i1")
     ft_b = np.rint(sd["ft.bias"] * QA).clip(-32768, 32767).astype("<i2")
     psqt_max = int(PSQT_CLAMP * QA * QB)
     psqt_w = np.rint(sd["psqt.weight"].T * (QA * QB)).clip(-psqt_max, psqt_max).astype("<i4")
     q: dict[str, np.ndarray] = {"ft_weight": ft_w, "ft_bias": ft_b, "psqt_weight": psqt_w}
-    for k in range(V6_NUM_BUCKETS):
+    for k in range(num_buckets):
         q[f"l1_w_{k}"] = np.rint(sd[f"l1.{k}.weight"] * QB).clip(-127, 127).astype("<i1")
         q[f"l1_b_{k}"] = np.rint(sd[f"l1.{k}.bias"] * (QA * QB)).astype("<i4")
         q[f"l2_w_{k}"] = np.rint(sd[f"l2.{k}.weight"] * QB).clip(-127, 127).astype("<i1")
         q[f"l2_b_{k}"] = np.rint(sd[f"l2.{k}.bias"] * (QA * QB)).astype("<i4")
-        q[f"l3_w_{k}"] = np.rint(sd[f"l3.{k}.weight"].reshape(V4_L3_IN) * QB).clip(-127, 127).astype("<i1")
+        q[f"l3_w_{k}"] = np.rint(sd[f"l3.{k}.weight"].reshape(l3_in) * QB).clip(-127, 127).astype("<i1")
         q[f"l3_b_{k}"] = np.rint(sd[f"l3.{k}.bias"].reshape(1) * (QA * QB)).astype("<i4")
     return q
 
 
-def write_snn12(path: Path, q: dict[str, np.ndarray]) -> None:
+def write_snn12(
+    path: Path,
+    q: dict[str, np.ndarray],
+    magic: int = NNUE_V12_MAGIC,
+    version: int = NNUE_V12_VERSION,
+    l1_size: int = L1_SIZE,
+    l2_size: int = L2_SIZE,
+    num_buckets: int = V6_NUM_BUCKETS,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     header = struct.pack(
         "<10I",
-        NNUE_V12_MAGIC,
-        NNUE_V12_VERSION,
+        magic,
+        version,
         V12_NUM_FEATURES,
         256,
-        L1_SIZE,
-        L2_SIZE,
-        V6_NUM_BUCKETS,
+        l1_size,
+        l2_size,
+        num_buckets,
         QA,
         QB,
         EVAL_SCALE,
@@ -263,7 +292,7 @@ def write_snn12(path: Path, q: dict[str, np.ndarray]) -> None:
         f.write(q["ft_weight"].tobytes())
         f.write(q["ft_bias"].tobytes())
         f.write(q["psqt_weight"].tobytes())
-        for k in range(V6_NUM_BUCKETS):
+        for k in range(num_buckets):
             f.write(q[f"l1_w_{k}"].tobytes())
             f.write(q[f"l1_b_{k}"].tobytes())
             f.write(q[f"l2_w_{k}"].tobytes())
@@ -273,13 +302,20 @@ def write_snn12(path: Path, q: dict[str, np.ndarray]) -> None:
 
 
 def verify_c_parity_v12(
-    nnue_check: str, weights_path: Path, data_path: Path, q: dict[str, np.ndarray], recs: np.ndarray, count: int
+    nnue_check: str,
+    weights_path: Path,
+    data_path: Path,
+    q: dict[str, np.ndarray],
+    recs: np.ndarray,
+    count: int,
+    num_buckets: int = V6_NUM_BUCKETS,
+    arch_label: str = "SN12-256",
 ) -> None:
     if not nnue_check or not os.path.isfile(nnue_check):
         return
     sub = recs[:count]
-    x_w, x_b, buckets, _, _ = encode_batch_v12_np(sub)
-    py_scores = eval_v9_quantized_np(q, x_w, x_b, buckets, 256, V6_NUM_BUCKETS)
+    x_w, x_b, buckets, _, _ = encode_batch_v12_np(sub, num_buckets=num_buckets)
+    py_scores = eval_v9_quantized_np(q, x_w, x_b, buckets, 256, num_buckets)
     proc = subprocess.run(
         [nnue_check, str(weights_path), str(data_path), str(len(sub))],
         check=True,
@@ -288,10 +324,10 @@ def verify_c_parity_v12(
     )
     c_scores = np.array([int(line) for line in proc.stdout.strip().splitlines()], dtype=np.int32)
     max_diff = int(np.max(np.abs(py_scores - c_scores))) if len(c_scores) else 0
-    print(f"SN12-256 parity check ({len(c_scores)} positions): max_abs_diff={max_diff}")
+    print(f"{arch_label} parity check ({len(c_scores)} positions): max_abs_diff={max_diff}")
     if len(c_scores) != len(py_scores) or max_diff != 0:
         raise RuntimeError(
-            f"SN12-256 C <-> Python parity mismatch: len {len(c_scores)} vs {len(py_scores)}, max_diff={max_diff}"
+            f"{arch_label} C <-> Python parity mismatch: len {len(c_scores)} vs {len(py_scores)}, max_diff={max_diff}"
         )
 
 
@@ -467,7 +503,8 @@ def stream_load_v12(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train SN12s (SNN6 + tail/vacate planes) or build --vac-cache-only.")
+    ap = argparse.ArgumentParser(description="Train SN12/SN13/SN14 (2280-feat tail/vacate planes) or build --vac-cache-only.")
+    ap.add_argument("--arch", default="sn12", choices=list(V12_ARCH_SPECS.keys()))
     ap.add_argument("--data", type=Path, nargs="+", required=True)
     ap.add_argument("--data-weights", type=float, nargs="*", default=None)
     ap.add_argument("--file-lambdas", type=float, nargs="*", default=None)
@@ -507,11 +544,13 @@ def main() -> None:
     import torch.nn as nn
     import torch.nn.functional as F
 
+    magic, version, l1_size, l2_size, num_buckets, len_bins, arch_label = V12_ARCH_SPECS[args.arch]
+    l2_in = l1_size * 2
+    l3_in = l1_size + l2_size
     ft_size = 256
     pair_out = ft_size // 2
     l1_in = pair_out * 2
     pair_scale = (QA * QA) / 128.0
-    num_buckets = V6_NUM_BUCKETS
 
     class SnakeNNUEv12(nn.Module):
         def __init__(self) -> None:
@@ -521,9 +560,9 @@ def main() -> None:
             # Small init on extra features stabilizes early training alongside base features.
             self.psqt = nn.Linear(V12_NUM_FEATURES, num_buckets, bias=False)
             nn.init.zeros_(self.psqt.weight)
-            self.l1 = nn.ModuleList([nn.Linear(l1_in, L1_SIZE) for _ in range(num_buckets)])
-            self.l2 = nn.ModuleList([nn.Linear(V4_L2_IN, L2_SIZE) for _ in range(num_buckets)])
-            self.l3 = nn.ModuleList([nn.Linear(V4_L3_IN, 1) for _ in range(num_buckets)])
+            self.l1 = nn.ModuleList([nn.Linear(l1_in, l1_size) for _ in range(num_buckets)])
+            self.l2 = nn.ModuleList([nn.Linear(l2_in, l2_size) for _ in range(num_buckets)])
+            self.l3 = nn.ModuleList([nn.Linear(l3_in, 1) for _ in range(num_buckets)])
 
         def forward(self, x_w: torch.Tensor, x_b: torch.Tensor, buckets: torch.Tensor) -> torch.Tensor:
             aw = torch.clamp(self.ft(x_w), 0.0, 1.0)
@@ -578,6 +617,9 @@ def main() -> None:
             xw6, xb6, bk_t, out_t, score_t = self.base.encode_batch(
                 gpu_ds, idx_t, syms=syms_t, swaps=swaps_t, dtype=dtype
             )
+            if num_buckets == V14_NUM_BUCKETS:
+                lb_t = ((gpu_ds["w_len"][idx_t].to(t.int16) + gpu_ds["b_len"][idx_t].to(t.int16) - 6) // 8).clamp_(0, V14_LEN_BINS - 1).to(t.int64)
+                bk_t = t.where(bk_t >= NUM_BUCKETS, lb_t + V14_LEN_BINS, lb_t)
             bsz = idx_t.shape[0]
             xw = t.zeros((bsz, V12_NUM_FEATURES), dtype=dtype, device=self.device)
             xb = t.zeros((bsz, V12_NUM_FEATURES), dtype=dtype, device=self.device)
@@ -692,15 +734,15 @@ def main() -> None:
     n_train, n_val = st["n_train"], st["n_val"]
 
     print(
-        f"SN12-256 device={device} amp={args.amp} total={st['total']} "
+        f"{arch_label} (L1={l1_size}, L2={l2_size}, buckets={num_buckets}) device={device} amp={args.amp} total={st['total']} "
         f"train={n_train} val={n_val} games={st['n_games']} bucket_power={args.bucket_power}"
     )
 
-    b_len_bin_t = ((train_gpu["w_len"].to(torch.int16) + train_gpu["b_len"].to(torch.int16) - 6) // 8).clamp_(0, NUM_BUCKETS - 1).to(torch.uint8)
-    train_bk_t = torch.where(train_gpu["topo"][17], b_len_bin_t + NUM_BUCKETS, b_len_bin_t)
+    b_len_bin_t = ((train_gpu["w_len"].to(torch.int16) + train_gpu["b_len"].to(torch.int16) - 6) // 8).clamp_(0, len_bins - 1).to(torch.uint8)
+    train_bk_t = torch.where(train_gpu["topo"][17], b_len_bin_t + len_bins, b_len_bin_t)
     del b_len_bin_t
     bk_counts_t = torch.bincount(train_bk_t.to(torch.int64), minlength=num_buckets)
-    print("  train 16-bucket counts:", bk_counts_t.tolist())
+    print(f"  train {num_buckets}-bucket counts:", bk_counts_t.tolist())
 
     sample_w_t = st.pop("train_fw_t")
     if args.bucket_power > 0.0:
@@ -813,8 +855,10 @@ def main() -> None:
     torch.save(
         {
             "state_dict": model.state_dict(),
-            "arch": "SN12-256",
+            "arch": arch_label,
             "ft_size": 256,
+            "l1_size": l1_size,
+            "l2_size": l2_size,
             "num_buckets": num_buckets,
             "best_val_loss": best_val_loss,
             "best_epoch": best_epoch,
@@ -823,13 +867,30 @@ def main() -> None:
     )
 
     sd_np = {k: v.detach().cpu().numpy() for k, v in model.state_dict().items()}
-    q = quantize_v12_state_dict(sd_np)
-    write_snn12(args.out_bin, q)
+    q = quantize_v12_state_dict(sd_np, num_buckets=num_buckets, l3_in=l3_in)
+    write_snn12(
+        args.out_bin,
+        q,
+        magic=magic,
+        version=version,
+        l1_size=l1_size,
+        l2_size=l2_size,
+        num_buckets=num_buckets,
+    )
     print(f"exported {args.out_bin} ({args.out_bin.stat().st_size} bytes)")
 
     first_data = args.data[0]
     first_recs = np.fromfile(first_data, dtype=RECORD_V2_DTYPE, count=512)
-    verify_c_parity_v12(args.nnue_check, args.out_bin, first_data, q, first_recs, len(first_recs))
+    verify_c_parity_v12(
+        args.nnue_check,
+        args.out_bin,
+        first_data,
+        q,
+        first_recs,
+        len(first_recs),
+        num_buckets=num_buckets,
+        arch_label=arch_label,
+    )
 
 
 if __name__ == "__main__":

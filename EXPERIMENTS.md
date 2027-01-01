@@ -9,7 +9,7 @@ Tracks everything **currently active** in the Battlesnake Duels engine (`search`
 ## Currently Active Production Configuration
 
 - **Binary defaults** ([main.c](main.c)):
-  - Evaluator: **`SN12-256`** (`data/nnue_v12_256_g13all_l74.bin`, `899,176` B) — promoted from `SNN6-256` (`data/nnue_v6_256_g12w_l74.bin`)
+  - Evaluator: **`SN14-256`** (`data/nnue_v14_256_g13all_l74.bin`, `1,339,712` B) — promoted from `SN12-256` (`data/nnue_v12_256_g13all_l74.bin`, `899,176` B)
   - Search budget: `--time-ms 300`, `--depth 32` (raised from `20`), `--threads 20` (Lazy SMP), `--contempt 80` (live server only; `search.c` global default stays `0` for `arena`/`selfplay`/tests)
   - Live logging: `logs/live_games/` (`live_games.jsonl`, `live_games.bin` `TRV2`, `live_seeds.bin` `BSLD`)
 - **Active `SEARCH_DEFAULT_FLAGS` = `0x1FE8`** ([search.h](search.h), [search.c](search.c)) — all 100% exact minimax:
@@ -25,12 +25,12 @@ Tracks everything **currently active** in the Battlesnake Duels engine (`search`
   - **2-way depth-preferred cluster** (`struct tt_bucket`, 32 B: `slot[0]` depth-preferred, `slot[1]` always-replace), lockless XOR-keyed `_Atomic u64` entries
   - `TT_DEFAULT_SIZE = 1u<<19` buckets (**16 MB**, `1M` entries) for `threads < 4`
   - `TT_SMP_SIZE = 1u<<21` buckets (**64 MB**, `4M` entries, matched to Ryzen 9 9900X's 64 MiB L3) for `threads >= 4`
-- **Active NNUE Architecture (`SN12-256` / `SN12s`)** ([nnue.h](nnue.h), [nnue.c](nnue.c), [train/train_nnue_v12.py](train/train_nnue_v12.py)):
+- **Active NNUE Architecture (`SN14-256` / `SN14s`)** ([nnue.h](nnue.h), [nnue.c](nnue.c), [train/train_nnue_v12.py](train/train_nnue_v12.py)):
   - **Frontend (`2,280` binary features/perspective)**: `SNN6` (`0..1231`) + incremental `us_tail`/`them_tail` (`1232..1473`) + leaf own/opp tail `(dx, dy, manhattan)` (`1474..1599`) + leaf `7×7` vacate-time thermometer `vac==1, <=4, <=10, <=20` (`1600..1795`) + leaf full-board `us/them × (vac<=4, vac<=10)` (`1796..2279`).
-  - **Backend**: shared FT (`2280 → 256`, `i8` on disk, `FT_CLAMP=0.40`, `|w_q| <= 50`) → `u8` `(lo*hi)>>7` pairwise (`256 → 128×2 = 256`) → `PSQT[16]` linear shortcut (`i32`, transposed at load) → `16` phase stacks (`8` total-len bins `(w+b-6)/8` capped at `>=62`, × `{connected, tv_separated}`) → `256 → 32` (`CReLU ⊕ SqrCReLU = 64`) → `32` (`h1` skip `⊕ h2 = 64`) → `1` (AVX-512 VNNI `dpbusd`).
-  - **Leaf optimizations** (verified `AVX-512 VNNI == AVX2 == scalar == Python`, `max_abs_diff=0`): `rows11_pad` 11-bit rank extraction + `NNUE_WIN_WALL_MASK[121]` + `ctzll` emit (shared with `SNN2`–`SN11`), `SN12` fused `compute_v6_topo_and_vac_state` (`vac_at[1..20]`), shared per-position `nnue_v12_rows`, AVX-512 `k+=4` `vpaddb` pairs (guarded by `net->v12_ft_le63`), and 4-way horizontal vector reduce in `eval_v8s_head_avx512`.
+  - **Backend**: shared FT (`2280 → 256`, `i8` on disk, `FT_CLAMP=0.40`, `|w_q| <= 50`) → `u8` `(lo*hi)>>7` pairwise (`256 → 128×2 = 256`) → `PSQT[22]` linear shortcut (`i32`, transposed at load) → **`22` phase stacks** (`11` total-len bins `(w+b-6)/8` splitting `62–69, 70–77, 78–85, 86+`, × `{connected, tv_separated}`) → **`256 → 64`** (`CReLU ⊕ SqrCReLU = 128`) → **`64`** (`h1` skip `⊕ h2 = 128`) → `1` (AVX-512 VNNI `dpbusd`).
+  - **Leaf optimizations** (verified `AVX-512 VNNI == AVX2 == scalar == Python`, `max_abs_diff=0`): `rows11_pad` 11-bit rank extraction + `NNUE_WIN_WALL_MASK[121]` + `ctzll` emit (shared with `SNN2`–`SN14`), fused `compute_v6_topo_and_vac_state` (`vac_at[1..20]`), shared per-position `nnue_v12_rows`, AVX-512 `k+=4` `vpaddb` pairs (guarded by `net->v12_ft_le63`), and 4-way horizontal vector reduce in `eval_v8s_head_avx512` / `eval_v11s_head_avx512`.
   - **Quantization**: `QA=127`, `QB=64`, `EVAL_SCALE=400`.
-  - **Prior champion (`SNN6-256` / `SNN6s`, `1,232` features, `879 KB`)**: kept for reference and cross-play; details in `NNUE Architecture History` below.
+  - **Prior champions**: `SN12-256` (`32×32, 16b`, `899 KB`) and `SNN6-256` (`1,232` features, `879 KB`) kept for reference and `gen14` cross-play.
 
 ---
 
@@ -236,3 +236,32 @@ Tracks everything **currently active** in the Battlesnake Duels engine (`search`
     - `v12_g13all` vs `g12w`: **`97W–625D–78L` (`51.19% ± 3.46%`, `+8.3 Elo`)** (`1,600g` combined `5 ms`: `217W–1,232D–151L` = **`52.06%`, `+14.3 Elo`**).
     - `v12_g13all` vs `v6_g13all`: **`106W–615D–79L` (`51.69% ± 3.46%`, `+11.7 Elo`)** (`1,600g` combined `5 ms`: `224W–1,220D–156L` = **`52.12%`, `+14.8 Elo`**).
 - **Next high-ROI follow-ups**: (1) test `SN12` + `L1=64, L2=64` / `22` buckets, (2) run `gen14` cross-play with `SN12` (after rebuilding `./selfplay` and `./snake` with the sign fix and `SN12` support).
+
+---
+
+## `SN13` (`64×64, 16b`) & `SN14` (`64×64, 22b`) Capacity Ablation
+
+- **Setup** ([nnue.h](nnue.h), [nnue.c](nnue.c), [nnue_check.c](nnue_check.c), [train/train_nnue_v12.py](train/train_nnue_v12.py)):
+  - Added `SN13` (`magic="SN13"`, `v13`, `2,280` features, `L1=64, L2=64`, `16` buckets, **`1,133,672` B**) and `SN14` (`magic="SN14"`, `v14`, `2,280` features, `L1=64, L2=64`, `22` buckets splitting `w+b >= 62` into `62–69, 70–77, 78–85, 86+` × `{conn, sep}`, **`1,339,712` B**). Added 4-way horizontal vector reduce to `eval_v11s_head_avx512`.
+  - Verified: `make test` `34/34` (ASan + UBSan), **`AVX-512 VNNI == AVX2 == scalar == Python` (`max_abs_diff=0`)** on `512` `live_games.bin` pos for both `SN13` and `SN14` (fixed missing `V13S || V14S` branch in `nnue_check.c`).
+  - Trained on exact same `gen7–13 + eg_d10` (`112.46M` `TRV2` pos, `l74` recipe, `seed=42`): `SN13` `1,284.5s` (`val_loss=0.57950`, `-0.00025` vs `SN12` `0.57975`), `SN14` `1,461.8s` (`val_loss=0.57943`, `-0.00032`).
+  - Idle `arena --bench` (median of 3): `SN12` `1.257M nps`, `SN13` `1.205M nps` (`-4.1%`), `SN14` `1.189M nps` (`-5.4%`).
+  - `live_games.bin` BCE (`all / mid<40 / eg>=62 / eg>=70`):
+    - `v12_16b` (`32×32, 16b`): **`0.5630 / 0.6337 / 0.3337 / 0.3339`**
+    - `v13_64_16b` (`64×64, 16b`): `0.5651 / 0.6348 / 0.3352 / 0.3353`
+    - `v14_64_22b` (`64×64, 22b`): `0.5657 / 0.6348 / 0.3385 / 0.3356`
+- **Results (vs `SN12-256` `data/nnue_v12_256_g13all_l74.bin`)**:
+| Benchmark | `SN13-256` (`64×64, 16b`) vs `SN12` | `SN14-256` (`64×64, 22b`) vs `SN12` |
+| --- | --- | --- |
+| `d=4` (`400g`, `w=20`) | `69W–249D–82L` (`48.38%`, `-11.3` H2H, `-2.3` RR) | **`88W–249D–63L` (`53.12%`, `+21.7` H2H, `+12.7` RR)** |
+| `nodes=16k` (`800g`, `w=20`) | `75W–659D–66L` (`50.56%`, `+3.9` H2H, `+5.9` RR) | **`87W–650D–63L` (`51.50%`, `+10.4` H2H, `+8.4` RR)** |
+| `5 ms` real-time (`800g`, `w=8`, `6,506/6,462` vs `6,960` n/mv) | `77W–648D–75L` (`50.12%`, `+0.9`) | **`89W–640D–71L` (`51.12%`, `+7.8`)** |
+| **Full-game (`2,000g`)** | `221W–1,556D–223L` (`49.95%`, `-0.3 Elo`) | **`264W–1,539D–197L` (`51.68%`, `+11.6 Elo`, `z=+3.12`, `p=0.0018`)** |
+| `live>=62` (`800g`, `16k/16k`, `2,185` seeds) | **`396W–25D–379L` (`51.06%`, `+7.4`)** | `393W–20D–387L` (`50.38%`, `+2.6`) |
+| `eg>=70` (`800g`, `16k/16k`, `3,198` seeds) | **`398W–15D–387L` (`50.69%`, `+4.8`)** | `383W–14D–403L` (`48.75%`, `-8.7`) |
+| **Grand total (`3,600g` H2H)** | `1,015W–1,596D–989L` (`50.36%`, `+2.5 Elo`) | **`1,040W–1,573D–987L` (`50.74%`, `+5.1 Elo`)** |
+  - 3-way RR H2H (`v13` vs `v14`): `d=4` `67W–259D–74L` (`49.12%` for `v13`), `16k` `85W–629D–86L` (`49.94%` for `v13`).
+- **Takeaways**:
+  - `L1=64, L2=64` alone (`SN13`) mirrors `SN11`: modest endgame edge (`+7.4` / `+4.8`), `-6.5%` NPS (`1.220M` vs `1.307M`), dead heat overall (`49.95%` full-game).
+  - Adding **`22` buckets (`SN14`)** drove a clear, statistically significant full-game gain (`+21.7 / +10.4 / +7.8`, **`2,000g` `+11.6 Elo`, `z=+3.12`**) despite `-7.2%` NPS (`1.213M` vs `1.307M`), while `eg>=70` dipped (`-8.7`, `z=-0.71`) due to sparser upper buckets (`62–69: 6.4M`, `70–77: 4.2M`, `78–85: 2.4M`, `86+: 3.9M`; separated upper bins `27k–66k`).
+  - **Promoted to default in [main.c](main.c)** (`data/nnue_v14_256_g13all_l74.bin`). Next up: **`gen14` cross-play** anchored on `SN14-256` (rebuild `./selfplay` and `./snake` on Proxmox/contributors for the `selfplay.c` sign fix + `SN12`/`SN13`/`SN14` support; optional quick follow-up later: `32×32 + 22b` to test keeping `SN12`'s speed with `22` buckets).
