@@ -16,7 +16,7 @@ static void print_usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s [--nnue PATH | --hce] [--port PORT] [--depth D] [--time-ms MS] [--threads N]\n"
 		"          [--contempt N] [--log-dir DIR | --no-log]\n"
-		"  defaults: --nnue %s --port 8765 --time-ms 300 --depth 32 --threads 20 --contempt 40 --log-dir logs/live_games\n",
+		"  defaults: --nnue %s --port 8765 --time-ms 300 --depth 32 --threads 12 --contempt 40 --log-dir logs/live_games\n",
 		prog, DEFAULT_NNUE_PATH);
 }
 
