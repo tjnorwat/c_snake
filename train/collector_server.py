@@ -98,18 +98,19 @@ class CollectorState:
         self.seed_pack_pct = args.seed_pack_pct if self.seed_pack is not None else 0
         if self.seed_pack_pct < 0 or self.seed_pack_pct > 100:
             raise SystemExit("--seed-pack-pct must be in [0, 100]")
-        if self.pool_entries or (self.seed_pack is not None and self.seed_pack_pct != 100):
-            sig_obj = {
-                "primary": self.eval_sha256,
-                "pool": [(sha, wt) for _, sha, wt in self.pool_entries],
-                "seed_pack": self.seed_pack_sha256,
-                "seed_pack_pct": self.seed_pack_pct,
-            }
-            self.wave_sig_sha256 = hashlib.sha256(
-                json.dumps(sig_obj, sort_keys=True).encode("utf-8")
-            ).hexdigest()
-        else:
-            self.wave_sig_sha256 = self.eval_sha256
+        sig_obj = {
+            "primary": self.eval_sha256,
+            "pool": [(sha, wt) for _, sha, wt in self.pool_entries],
+            "seed_pack": self.seed_pack_sha256,
+            "seed_pack_pct": self.seed_pack_pct,
+            "max_turns": args.max_turns,
+            "depth": args.depth,
+            "depth_hi": args.depth_hi,
+            "depth_hi_len": args.depth_hi_len,
+        }
+        self.wave_sig_sha256 = hashlib.sha256(
+            json.dumps(sig_obj, sort_keys=True).encode("utf-8")
+        ).hexdigest()
         self.job_games = args.job_games
         self.depth = args.depth
         self.depth_hi = args.depth_hi

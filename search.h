@@ -23,6 +23,7 @@ enum search_flag : u32 {
 	SEARCH_ROOT_PVS = 1u << 10,
 	SEARCH_INNER_PVS = 1u << 11,
 	SEARCH_SMP_DIVERSE = 1u << 12,
+	SEARCH_RESP_ORDER = 1u << 13,
 };
 
 constexpr u32 SEARCH_DEFAULT_FLAGS = SEARCH_ASPIRATION | SEARCH_TT_REUSE | SEARCH_H2H_ORDER |
@@ -62,3 +63,7 @@ struct search_result iterative_deepening_opts_c(struct gamestate *state, i32 max
 						const struct nnue_net *net, u64 *out_nodes,
 						i64 node_limit, i32 time_limit_ms, u32 flags,
 						i32 contempt);
+struct search_result iterative_deepening_opts_ct(struct gamestate *state, i32 max_depth,
+						 const struct nnue_net *net, u64 *out_nodes,
+						 i64 node_limit, i32 time_limit_ms, u32 flags,
+						 i32 contempt, i32 threads);

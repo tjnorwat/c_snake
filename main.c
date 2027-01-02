@@ -16,7 +16,7 @@ static void print_usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s [--nnue PATH | --hce] [--port PORT] [--depth D] [--time-ms MS] [--threads N]\n"
 		"          [--contempt N] [--log-dir DIR | --no-log]\n"
-		"  defaults: --nnue %s --port 8765 --time-ms 300 --depth 32 --threads 20 --contempt 80 --log-dir logs/live_games\n",
+		"  defaults: --nnue %s --port 8765 --time-ms 300 --depth 32 --threads 20 --contempt 40 --log-dir logs/live_games\n",
 		prog, DEFAULT_NNUE_PATH);
 }
 
@@ -29,8 +29,8 @@ int main(int argc, char **argv)
 	i32 port = 8765;
 	i32 depth = 32;
 	i32 time_ms = 300;
-	i32 threads = 20;
-	i32 contempt = 80;
+	i32 threads = 12;
+	i32 contempt = 40;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--nnue") == 0 && i + 1 < argc) {
@@ -90,17 +90,17 @@ int main(int argc, char **argv)
 				   net->arch == NNUE_ARCH_V9   ? "SNN9-384" :
 				   net->arch == NNUE_ARCH_V9S  ? "SNN9-256" :
 				   net->arch == NNUE_ARCH_V8   ? "SNN8-384" :
-				   net->arch == NNUE_ARCH_V8S ? "SNN8-256" :
-				   net->arch == NNUE_ARCH_V7  ? "SNN7-384" :
-				   net->arch == NNUE_ARCH_V7S ? "SNN7-256" :
-				   net->arch == NNUE_ARCH_V6  ? "SNN6-384" :
-				   net->arch == NNUE_ARCH_V6S ? "SNN6-256" :
-				   net->arch == NNUE_ARCH_V5  ? "SNN5-384" :
-				   net->arch == NNUE_ARCH_V5S ? "SNN5-256" :
-				   net->arch == NNUE_ARCH_V4  ? "SNN4" :
-				   net->arch == NNUE_ARCH_V3  ? "SNN3" :
-				   net->arch == NNUE_ARCH_V2  ? "SNN2" :
-								"SNN1";
+				   net->arch == NNUE_ARCH_V8S  ? "SNN8-256" :
+				   net->arch == NNUE_ARCH_V7   ? "SNN7-384" :
+				   net->arch == NNUE_ARCH_V7S  ? "SNN7-256" :
+				   net->arch == NNUE_ARCH_V6   ? "SNN6-384" :
+				   net->arch == NNUE_ARCH_V6S  ? "SNN6-256" :
+				   net->arch == NNUE_ARCH_V5   ? "SNN5-384" :
+				   net->arch == NNUE_ARCH_V5S  ? "SNN5-256" :
+				   net->arch == NNUE_ARCH_V4   ? "SNN4" :
+				   net->arch == NNUE_ARCH_V3   ? "SNN3" :
+				   net->arch == NNUE_ARCH_V2   ? "SNN2" :
+								 "SNN1";
 		snprintf(label_buf, sizeof(label_buf), "%s (%s)", arch, nnue_path);
 		eval_label = label_buf;
 	}

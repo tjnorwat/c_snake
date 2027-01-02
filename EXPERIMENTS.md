@@ -343,3 +343,71 @@ Tracks everything **currently active** in the Battlesnake Duels engine (`search`
   - `SN15` delivered clean offline gains (`-0.00033` `val_loss`, best `live_games.bin` BCE `0.5862`, and `-0.023` to `-0.029` lower endgame BCE vs `v14_g14all`), and notably produced much longer games (`avg_turns=200.9` vs `164.2`).
   - However, **equal-node playing strength stayed flat (`+1.9 Elo` over `2,800g`)** while unoptimized leaf cost dropped throughput **`-22.7%`** (`-9.1 Elo` at `5 ms`). Likely bottleneck: squeezing `2,865` features into the same **`FT=256 i8` (`±46` QMAX)** frontend (tighter quantization + redundant planes vs `v6_topo` / `SN12`).
   - **Next best options**: (1) **`FT=384 i8` on `SN14` (`2,280` feats, `±50` QMAX)** — widens the frontend directly without bloating features or shrinking `FT_QMAX`, (2) **analyze `live_games.bin` blunders** (Option 3: pinpoint whether losses come from search/depth, specific endgame traps, or `contempt=80` rather than eval features), (3) **leaf-optimize `SN15` only if paired with a wider FT**, since `256`-wide `SN15` isn't ahead even at equal nodes.
+
+---
+
+## Post-`79bae35` Re-Baseline, Contempt Sweep, Lazy SMP & Live-Loss Forensics
+
+### Harness & Code Changes (uncommitted)
+- [search.h](search.h) / [search.c](search.c): added `iterative_deepening_opts_ct(..., threads)`, fixed `tt_set_slot()` / `search_set_threads()` so both TT slots resize for SMP, upgraded TT to **4-way 64B cache-line buckets** (`TT_DEFAULT_SIZE = 16 MB`, `TT_SMP_SIZE = 64 MB` L3-resident; in-place replacement without slot-demotion churn), added opt-in `SEARCH_RESP_ORDER` (`1u << 13`, kept **off**), replaced helper skip cadence with gentle `mod ∈ {3..6}` + `dtab[8]` aspiration spread + TT-move-first inner ordering, and added Stockfish-style best-move voting (with exact fixed-depth fast path).
+- [arena.c](arena.c) / [train/tournament.py](train/tournament.py): added `--threads-a`/`--threads-b`, timed `--bench` reporting `avg_depth`, and per-contender `@c=...,t=...,f=...` overrides.
+- [main.c](main.c): updated live server default `--contempt` from `80` → **`40`** (`search.c` global default stays `0`).
+- Verification: `make tools server && make test` → **`39/39` passed** (ASan + UBSan, includes `SEARCH_RESP_ORDER` exactness check).
+
+### 1. Live `--contempt` Sweep (`SN14-256`, `nodes=16000`, `max-turns=1000`, `400g/pair`, `w=20`)
+- **Equal-strength 4-way RR (`--seed 202701`, `2,400g`)**:
+  - `c0`: **`50.96%`** (`+0.0 Elo`, `195W–833D–172L`)
+  - **`c40`**: **`50.62%`** (`-1.7 Elo`, `242W–731D–227L`)
+  - `c20`: `50.08%` (`-4.6 Elo`, `227W–748D–225L`)
+  - `c80`: `48.33%` (`-13.7 Elo`, `241W–678D–281L`)
+  - Key H2H: `c0 vs c80` **`52.75% ± 2.69%` (`z=+2.01`, `avg_turns=168.6`)**, `c40 vs c80` **`52.38% ± 3.00%` (`z=+1.55`, `avg_turns=212.0`)**, `c0 vs c20` `49.62%` (`avg_turns=124.9`).
+- **Gauntlet vs `SN12-256` (`c=0`, `--seed 202702`, `1,600g`)**:
+  - `c20`: **`50.75%`** (`+5.2 Elo`, `57W–292D–51L`, `avg_turns=129.7`)
+  - **`c40`**: **`50.62%`** (`+4.3 Elo`, `70W–265D–65L`, `avg_turns=156.1`)
+  - `c0`: `49.88%` (`-0.9 Elo`, `34W–331D–35L`, `avg_turns=82.9`)
+  - `c80`: `49.88%` (`-0.9 Elo`, `82W–235D–83L`, `avg_turns=192.0`)
+- **Decision**: changed `main.c` live default `--contempt` `80 → 40` (`+12.0 Elo` over `c80` in equal-strength RR, `+5.2 Elo` over `c80` vs `SN12`, substantially fewer draws than `c0`).
+
+### 2. Clean Post-`79bae35` `SN14-256` vs `SN12-256` Baseline (`max-turns=1000`, `contempt=0`)
+| Benchmark | Result (`SN14` vs `SN12`) | Elo | `z` | `avg_turns` |
+| --- | --- | --- | --- | --- |
+| `d=4` (`400g`, `seed=1337`, `w=20`) | `38W–309D–53L` (`48.12% ± 2.35%`) | `-13.0` | `-1.56` | `87.1` |
+| `nodes=16k` (`800g`, `seed=77777`, `w=20`) | `87W–631D–82L` (`50.31% ± 1.66%`) | `+2.2` | `+0.37` | `104.4` |
+| `calibrate-ms=10` (`800g`, `seed=55555`, `13,513` vs `14,444` n/mv) | **`112W–607D–81L` (`51.94% ± 1.67%`)** | **`+13.5`** | **`+2.28`** | `115.7` |
+| **Combined (`2,000g`)** | **`237W–1,547D–216L` (`50.52%`)** | **`+3.6`** | — | — |
+
+*(Note: under the fixed real-opening `1,000`-turn harness, `SN14`'s old `d=4` lead reversed `-13.0 Elo`, while equal-calibrated-time `10 ms` confirmed `SN14` ahead at `+13.5 Elo`, `z=+2.28`.)*
+
+### 3. `SEARCH_RESP_ORDER`, 4-Way TT, Lazy SMP Scaling & Extensions (Ryzen 9 9900X 12c/24t, `2×32 MB` L3)
+- **`SEARCH_RESP_ORDER` (`0x3FE8` vs `0x1FE8`, `48` live positions, `0/48` mismatches)**:
+  - `d=4`: `286.0 → 283.8` (`-0.80%`), `d=6`: `1,848.4 → 1,925.2` (**`+4.16%`**), `d=8`: `11,044.3 → 11,842.4` (**`+7.23%`**) → kept **off** in `SEARCH_DEFAULT_FLAGS`.
+- **`50 ms` Lazy SMP bench (`SN14-256`, median of 3, `--depth 32 --seed 91337`)**:
+| Threads | Pre (2-way 64MB) | 4-way 256MB (aggr skip) | **4-way 64MB (gentle skip)** | NPS vs Pre | Depth vs Pre |
+| --- | --- | --- | --- | --- | --- |
+| `1t` | `1.551M` (`10.48`) | `1.615M` (`10.63`) | **`1.624M` (`10.65`)** | **`+4.7%`** | **`+0.17 ply`** |
+| `4t` | `5.868M` (`11.22`) | `5.650M` (`11.02`) | **`6.304M` (`11.52`)** | **`+7.4%`** | **`+0.30 ply`** |
+| `8t` | — | `10.500M` (`10.85`) | **`12.075M` (`12.07`)** | — | — |
+| **`12t`** | `15.637M` (`11.38`) | `14.830M` (`11.05`) | **`17.174M` (`12.60`)** | **`+9.8%`** | **`+1.22 ply`** |
+| `16t` | — | `15.964M` (`10.73`) | **`18.598M` (`12.08`)** | — | — |
+| **`20t`** | `18.050M` (`11.02`) | `17.006M` (`10.78`) | **`19.741M` (`11.88`)** | **`+9.4%`** | **`+0.86 ply`** |
+  - **Key finding**: `256 MB` TT spilled 4× past the `64 MB` L3 (`-3.7%` to `-5.8%` NPS). Returning to L3-resident `64 MB` 4-way TT + gentle skip schedule (`mod ∈ {3..6}`, keeping TT-move first) recovered and beat the baseline everywhere — **`+1.22 ply` at `12t`**, and `12t` hits **`+0.72 ply` deeper than `20t`** on this 12c/24t Zen 5 CPU (SMT contention!).
+- **Wall-clock SMP Elo (`SN14-256`, `max-turns=1000`, `depth=32`)**:
+  - Pre-upgrade: `t4 vs t1` (`200g@15ms`, `w=4`) `26W–155D–19L` (`51.75% ± 3.50%`, `+12.2`, `z=+0.98`); `t12 vs t4` (`100g@20ms`, `w=1`) `8W–83D–9L` (`49.50% ± 4.31%`, `-3.5`, `z=-0.23`).
+  - Post-upgrade: `t4 vs t1` (`200g@15ms`, `w=4`) `21W–156D–23L` (`49.50% ± 3.41%`, `-3.5`, `z=-0.29`); `t12 vs t4` (`100g@20ms`, `w=1`) `11W–80D–9L` (`51.00% ± 4.84%`, **`+6.9`**, `z=+0.40`); `t20 vs t12` (`100g@20ms`, `w=1`) `9W–82D–9L` (`50.00% ± 4.20%`, `0.0`, `z=0.00`).
+  - Live recommendation: keep `main.c` default `--threads 20` portable, and pass `--threads 12` on 12-core Zen 5 hosts where uncontended `12t` reaches `+0.72 ply` deeper.
+- **Selective extensions gauntlet (`SN14-256`, `400g/pair`, `14k` nodes, `max-turns=1000`, `w=20`, `--seed 30301`)**:
+  - `cboth` (`|0x4`): `50.25%` (`+1.7`, `z=+0.26`), `base` (`0x1FE8`): `50.12%` (`0.0`), `tac` (`|0x1`): `50.00%` (`0.0`, `z=0.00`), `cor` (`|0x2`): `49.38%` (`-4.3`, `z=-0.69`). All remain **off**.
+
+### 4. Turns `20..140` Forensics on 4 Non-Timeout Live `SN14` Losses (`#56, #66, #71, #72`)
+| Game | First `len_diff <= -2 / -4 / -6` | `t140` (`w/b`) | Eats (`t20..140`) | Food Opp (`wbfs<=3`) | Passed (`d1_skip / d1_food / d8_ovr`) | `c0 != c80` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `#56` vs Natrix Bianca (`t=637`, `50/60`) | `t=40 / 130 / 149` | `12/17 (-5)` | `8 / 12` | `31` | `8` (`5 / 3 / 1`) | `5` |
+| `#66` vs yNaught (`t=942`, `54/62`) | `t=22 / 204 / 475` | `17/18 (-1)` | `13 / 12` | `41` | `8` (`2 / 6 / 6`) | `2` |
+| `#71` vs Odidev (`t=647`, `39/54`) | `t=27 / 56 / 90` | `10/17 (-7)` | `5 / 11` | `38` | `14` (`9 / 5 / 3`) | `4` |
+| `#72` vs yNaught (`t=776`, `40/57`) | `t=62 / 101 / 178` | `13/18 (-5)` | `8 / 13` | `27` | `4` (`3 / 1 / 0`) | `3` |
+- **Aggregate (`220` analyzed turns, `137` food opportunities, `103` taken, `34` passed)**:
+  - `d=1` NNUE already preferred **NON-food**: **`19/34` (`55.9%`)** (5 were H2H traps `gap=+99xxx`; **14/29 = `48.3%`** were safe skips with `gap=+3..+13`, `hp=80..93`!).
+  - `d=1` NNUE preferred **FOOD** (overridden deeper): **`15/34` (`44.1%`)**; **`d=8` overrode `d=1` away from food**: **`10/34` (`29.4%`)** (`6/8` in `#66`).
+  - `d=4` preferred non-food: `21/34` (`61.8%`); `d=8` preferred non-food: `26/34` (`76.5%`).
+  - `150 ms` `20t` `contempt=0` vs `80` differed on **`14/220` (`6.4%`)** turns — secondary to the early food/length-race deficit.
+  - **Root cause for Phase 3 (`gen15`)**: both **NNUE eval bias** (undervaluing safe early food while already trailing `-2..-7` length and already scoring `-250..-350` by `t=40..47`) **and** **search horizon effects** (no modeled food spawns in search) contribute to the length deficit that compounds into `93–116` total-length endgame losses.

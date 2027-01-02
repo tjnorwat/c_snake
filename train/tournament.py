@@ -21,13 +21,27 @@ SPEED_B_RE = re.compile(r"B speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
 BENCH_NPS_RE = re.compile(r"bench:.*nps=(\d+)")
 
 
-def parse_contender(raw: str) -> tuple[str, str]:
-    if "=" in raw:
-        name, path = raw.split("=", 1)
-        return name.strip(), path.strip()
-    if raw == "hce":
-        return "hce", "hce"
-    return Path(raw).stem, raw
+def parse_contender(raw: str) -> tuple[str, str, dict[str, int]]:
+    overrides: dict[str, int] = {}
+    spec = raw
+    if "@" in raw:
+        spec, ov_str = raw.rsplit("@", 1)
+        for item in ov_str.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            k, v = item.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k not in ("c", "t", "f"):
+                raise SystemExit(f"Unknown contender override '{k}' in '{raw}' (use c=, t=, f=)")
+            overrides[k] = int(v, 0)
+    if "=" in spec:
+        name, path = spec.split("=", 1)
+        return name.strip(), path.strip(), overrides
+    if spec == "hce":
+        return "hce", "hce", overrides
+    return Path(spec).stem, spec, overrides
 
 
 def fit_elo(names: list[str], wins: list[list[float]], games: list[list[int]], anchor: str) -> dict[str, float]:
@@ -92,8 +106,12 @@ def run_arena_shard(
     time_ms: int,
     max_turns: int,
     seed: int,
-    threads: int = 1,
-    contempt: int = 0,
+    threads_a: int = 1,
+    threads_b: int = 1,
+    contempt_a: int = 0,
+    contempt_b: int = 0,
+    flags_a: int | None = None,
+    flags_b: int | None = None,
 ) -> tuple[int, int, int, float, int, int, int, int, int, int, int, int, int, int, int, int]:
     cmd = [
         bin_path,
@@ -111,17 +129,23 @@ def run_arena_shard(
         str(nodes_b),
         "--time-ms",
         str(time_ms),
-        "--threads",
-        str(threads),
+        "--threads-a",
+        str(threads_a),
+        "--threads-b",
+        str(threads_b),
         "--contempt-a",
-        str(contempt),
+        str(contempt_a),
         "--contempt-b",
-        str(contempt),
+        str(contempt_b),
         "--max-turns",
         str(max_turns),
         "--seed",
         str(seed),
     ]
+    if flags_a is not None:
+        cmd += ["--flags-a", hex(flags_a)]
+    if flags_b is not None:
+        cmd += ["--flags-b", hex(flags_b)]
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
     m = RESULT_RE.search(proc.stdout)
     if not m:
@@ -180,26 +204,31 @@ def main() -> None:
     if args.calibrate_ms > 0.0 and args.time_ms > 0:
         raise SystemExit("Pass either --calibrate-ms or --time-ms, not both")
 
+    parsed = [parse_contender(c) for c in args.contenders]
+    names = [p[0] for p in parsed]
+    paths = [p[1] for p in parsed]
+    ov_list = [p[2] for p in parsed]
+    c_threads = [ov.get("t", args.threads) for ov in ov_list]
+    c_contempt = [ov.get("c", args.contempt) for ov in ov_list]
+    c_flags = [ov.get("f") for ov in ov_list]
+    max_t = max(c_threads)
+    n = len(names)
+
     cpus = os.cpu_count() or 4
     if args.workers > 0:
         workers = args.workers
-    elif args.threads > 1:
-        workers = max(1, cpus // args.threads)
+    elif max_t > 1:
+        workers = max(1, cpus // max_t)
     elif args.time_ms > 0:
         workers = max(1, min(8, cpus // 3))
     else:
         workers = max(1, min(20, cpus - 2))
 
-    parsed = [parse_contender(c) for c in args.contenders]
-    names = [p[0] for p in parsed]
-    paths = [p[1] for p in parsed]
-    n = len(names)
-
     node_budgets = [args.nodes] * n
     if args.calibrate_ms > 0.0:
         print(f"calibrating per-contender budgets for {args.calibrate_ms:.1f} ms equivalent (3x median, shared seed):", flush=True)
         for i in range(n):
-            nps = calibrate_nps(args.bin, paths[i], args.seed + 90000, threads=args.threads)
+            nps = calibrate_nps(args.bin, paths[i], args.seed + 90000, threads=c_threads[i])
             bud = max(100, int(round(nps * args.calibrate_ms / 1000.0)))
             node_budgets[i] = bud
             print(f"  {names[i]}: {nps:,} nps -> {bud:,} nodes/move", flush=True)
@@ -275,8 +304,12 @@ def main() -> None:
                 args.time_ms,
                 args.max_turns,
                 s_seed,
-                args.threads,
-                args.contempt,
+                c_threads[i],
+                c_threads[j],
+                c_contempt[i],
+                c_contempt[j],
+                c_flags[i],
+                c_flags[j],
             ): (i, j)
             for i, j, g_shard, s_seed in jobs
         }
