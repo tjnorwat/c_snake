@@ -1,5 +1,12 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include "server.h"
@@ -26,6 +33,16 @@ struct live_game_slot {
 };
 
 static struct live_game_slot g_live_games[MAX_LIVE_GAMES];
+static pthread_mutex_t g_live_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_search_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static u64 server_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec;
+}
 
 static struct server_cfg g_cfg = {
 	.port = PORT,
@@ -77,8 +94,10 @@ static void live_slot_reset(struct live_game_slot *slot)
 
 static void live_log_cleanup(void)
 {
+	pthread_mutex_lock(&g_live_log_mu);
 	for (int i = 0; i < MAX_LIVE_GAMES; i++)
 		live_slot_reset(&g_live_games[i]);
+	pthread_mutex_unlock(&g_live_log_mu);
 }
 
 static bool mkdir_p(const char *dir)
@@ -190,20 +209,28 @@ static void live_record_turn(cJSON *root, const struct gamestate *state, int tur
 	const char *gid = json_game_id(root);
 	if (!gid)
 		return;
+
+	pthread_mutex_lock(&g_live_log_mu);
 	struct live_game_slot *slot = live_find_slot(gid, true);
-	if (!slot)
+	if (!slot) {
+		pthread_mutex_unlock(&g_live_log_mu);
 		return;
+	}
 	if (!slot->opp_name[0])
 		copy_sanitized_json(slot->opp_name, sizeof(slot->opp_name), json_opp_name(root));
 
 	u16 idx = slot->n_turns;
 	if (idx > 0 && slot->seeds[idx - 1].turn == (u16)turn)
 		idx--;
-	else if (idx >= MAX_LIVE_TURNS)
+	else if (idx >= MAX_LIVE_TURNS) {
+		pthread_mutex_unlock(&g_live_log_mu);
 		return;
+	}
 
-	if (!sim_fill_seed(&slot->seeds[idx], state, slot->id_hash, (u16)turn, 2, SEED_FLAG_ONLINE))
+	if (!sim_fill_seed(&slot->seeds[idx], state, slot->id_hash, (u16)turn, 2, SEED_FLAG_ONLINE)) {
+		pthread_mutex_unlock(&g_live_log_mu);
 		return;
+	}
 	sim_fill_record_v2(&slot->trv2[idx], state, score, slot->id_hash);
 	slot->n_turns = (u16)(idx + 1);
 	slot->last_seen_sec = (u64)time(nullptr);
@@ -213,6 +240,7 @@ static void live_record_turn(cJSON *root, const struct gamestate *state, int tur
 		slot->max_len = state->white.length;
 	if (state->black.length > slot->max_len)
 		slot->max_len = state->black.length;
+	pthread_mutex_unlock(&g_live_log_mu);
 }
 
 static i8 live_end_outcome(cJSON *root)
@@ -249,9 +277,13 @@ static void live_flush_game(cJSON *root)
 	if (!g_cfg.log_dir || !g_cfg.log_dir[0])
 		return;
 	const char *gid = json_game_id(root);
+
+	pthread_mutex_lock(&g_live_log_mu);
 	struct live_game_slot *slot = live_find_slot(gid, false);
-	if (!slot)
+	if (!slot) {
+		pthread_mutex_unlock(&g_live_log_mu);
 		return;
+	}
 
 	if (slot->n_turns > 0 && mkdir_p(g_cfg.log_dir)) {
 		i8 outcome = live_end_outcome(root);
@@ -301,6 +333,7 @@ static void live_flush_game(cJSON *root)
 		}
 	}
 	live_slot_reset(slot);
+	pthread_mutex_unlock(&g_live_log_mu);
 }
 
 static void send_response(int client_fd, int status, const char *status_text, const char *content_type,
@@ -494,13 +527,14 @@ static bool load_snake(struct player *p, cJSON *snake, int turn)
 		ring_next(&p->ring_head);
 	}
 
+	p->dir = DIR_NONE;
 	if (n >= 2) {
 		enum square neck;
 
 		if (!coord_xy(cJSON_GetArrayItem(body, 1), &x, &y))
 			return false;
 		neck = sq_from_xy(x, y);
-		if (neck != SQ_NONE)
+		if (neck != SQ_NONE && neck != p->head)
 			p->dir = dir_from_step(neck, p->head);
 	}
 
@@ -538,7 +572,8 @@ static const char *square_to_move_str(enum square from, enum square to)
 
 static const char *fallback_move(const struct player *self)
 {
-	const struct move_list *pseudo = &pseudo_moves[self->head][self->dir];
+	enum direction d = self->dir < DIR_STATE_NB ? self->dir : DIR_NONE;
+	const struct move_list *pseudo = &pseudo_moves[self->head][d];
 
 	if (pseudo->count == 0)
 		return "up";
@@ -656,6 +691,8 @@ static const char *dir_name(enum direction d)
 		return "E";
 	case DIR_W:
 		return "W";
+	case DIR_NONE:
+		return "NONE";
 	default:
 		return "?";
 	}
@@ -675,6 +712,56 @@ static int request_turn(cJSON *root)
 	if (cJSON_IsNumber(turn))
 		return turn->valueint;
 	return -1;
+}
+
+static i32 request_timeout_ms(cJSON *root)
+{
+	cJSON *game = cJSON_GetObjectItemCaseSensitive(root, "game");
+	cJSON *timeout = game ? cJSON_GetObjectItemCaseSensitive(game, "timeout") : nullptr;
+
+	if (cJSON_IsNumber(timeout)) {
+		i32 v = timeout->valueint;
+		if (v < 100)
+			v = 100;
+		if (v > 10000)
+			v = 10000;
+		return v;
+	}
+	return 500;
+}
+
+static i32 request_latency_ms(cJSON *root)
+{
+	cJSON *you = cJSON_GetObjectItemCaseSensitive(root, "you");
+	cJSON *lat = you ? cJSON_GetObjectItemCaseSensitive(you, "latency") : nullptr;
+	i32 v = 0;
+
+	if (cJSON_IsNumber(lat)) {
+		v = lat->valueint;
+	} else if (cJSON_IsString(lat) && lat->valuestring && lat->valuestring[0]) {
+		char *end = nullptr;
+		long parsed = strtol(lat->valuestring, &end, 10);
+		if (end != lat->valuestring)
+			v = (i32)parsed;
+	}
+	if (v < 0)
+		v = 0;
+	if (v > 400)
+		v = 400;
+	return v;
+}
+
+static i32 compute_move_budget_ms(i32 cfg_time_ms, i32 timeout_ms, i32 latency_ms, i32 elapsed_ms)
+{
+	if (cfg_time_ms <= 0)
+		return 0;
+	i32 margin = latency_ms + 90;
+	if (margin < 140)
+		margin = 140;
+	i32 max_safe = timeout_ms - margin - elapsed_ms;
+	if (max_safe < 15)
+		max_safe = 15;
+	return cfg_time_ms < max_safe ? cfg_time_ms : max_safe;
 }
 
 static const char *choose_solo_move(struct gamestate *state)
@@ -718,8 +805,12 @@ static const char *choose_solo_move(struct gamestate *state)
 	return square_to_move_str(saved.head, best);
 }
 
-static const char *choose_move(struct gamestate *state, bool has_opponent, struct search_result *out_res,
-			       u64 *out_nodes, bool *out_searched)
+static pthread_mutex_t g_stdout_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static const char *choose_move_budgeted(struct gamestate *state, bool has_opponent, u64 t_accept_ns,
+					i32 timeout_ms, i32 latency_ms, struct search_result *out_res,
+					u64 *out_nodes, bool *out_searched, bool *out_forced,
+					i32 *out_budget_ms, double *out_search_ms)
 {
 	if (out_res) {
 		out_res->best_move = SQ_NONE;
@@ -730,12 +821,50 @@ static const char *choose_move(struct gamestate *state, bool has_opponent, struc
 		*out_nodes = 0;
 	if (out_searched)
 		*out_searched = false;
+	if (out_forced)
+		*out_forced = false;
+	if (out_budget_ms)
+		*out_budget_ms = 0;
+	if (out_search_ms)
+		*out_search_ms = 0.0;
 	if (!has_opponent)
 		return choose_solo_move(state);
 
+	/* Instant response when only 0 or 1 non-suicidal moves exist (avoids burning 300 ms on forced turns). */
+	struct move_list safe_ml = { 0 };
+	u8 safe_n = gen_safe_moves(state, &state->white, &state->black, &safe_ml);
+	if (safe_n == 1) {
+		if (out_res) {
+			out_res->best_move = safe_ml.sq[0];
+			out_res->depth = 0;
+			out_res->score = g_cfg.net ? nnue_eval(g_cfg.net, state) : eval(state);
+		}
+		if (out_forced)
+			*out_forced = true;
+		return square_to_move_str(state->white.head, safe_ml.sq[0]);
+	}
+	if (safe_n == 0) {
+		if (out_res) {
+			out_res->best_move = SQ_NONE;
+			out_res->depth = 0;
+			out_res->score = -SCORE_MATE + 1;
+		}
+		if (out_forced)
+			*out_forced = true;
+		return fallback_move(&state->white);
+	}
+
 	u64 nodes = 0;
+	pthread_mutex_lock(&g_search_mu);
+	u64 t_search0 = server_now_ns();
+	i32 elapsed_ms = t_accept_ns > 0 && t_search0 >= t_accept_ns
+				 ? (i32)((t_search0 - t_accept_ns) / 1000000ULL)
+				 : 0;
+	i32 budget_ms = compute_move_budget_ms(g_cfg.time_ms, timeout_ms, latency_ms, elapsed_ms);
 	struct search_result result =
-		iterative_deepening_timed(state, g_cfg.depth, g_cfg.net, &nodes, 0, g_cfg.time_ms);
+		iterative_deepening_timed(state, g_cfg.depth, g_cfg.net, &nodes, 0, budget_ms);
+	u64 t_search1 = server_now_ns();
+	pthread_mutex_unlock(&g_search_mu);
 
 	if (out_res)
 		*out_res = result;
@@ -743,6 +872,10 @@ static const char *choose_move(struct gamestate *state, bool has_opponent, struc
 		*out_nodes = nodes;
 	if (out_searched)
 		*out_searched = true;
+	if (out_budget_ms)
+		*out_budget_ms = budget_ms;
+	if (out_search_ms)
+		*out_search_ms = (double)(t_search1 - t_search0) * 1e-6;
 
 	if (result.best_move == SQ_NONE)
 		return fallback_move(&state->white);
@@ -756,6 +889,9 @@ static void handle_start(int client_fd, char *body)
 	struct gamestate state;
 	bool has_opponent = false;
 
+	send_response(client_fd, 200, "OK", "text/plain", "ok");
+
+	pthread_mutex_lock(&g_stdout_mu);
 	printf("\n=== GAME START ===\n");
 
 	if (!body || !body[0]) {
@@ -774,14 +910,13 @@ static void handle_start(int client_fd, char *body)
 	}
 
 	fflush(stdout);
+	pthread_mutex_unlock(&g_stdout_mu);
 
 	if (root)
 		cJSON_Delete(root);
-
-	send_response(client_fd, 200, "OK", "text/plain", "ok");
 }
 
-static void handle_move(int client_fd, char *body)
+static void handle_move(int client_fd, char *body, u64 t_accept_ns)
 {
 	cJSON *root = cJSON_Parse(body);
 	struct gamestate state;
@@ -791,31 +926,44 @@ static void handle_move(int client_fd, char *body)
 	int turn = -1;
 
 	if (!root) {
-		printf("turn ?: move %s (parse error)\n", move);
-		fflush(stdout);
 		resp = move_response_json(move);
 		send_json_response(client_fd, 200, "OK", resp);
 		cJSON_Delete(resp);
+		pthread_mutex_lock(&g_stdout_mu);
+		printf("turn ?: move %s (parse error)\n", move);
+		fflush(stdout);
+		pthread_mutex_unlock(&g_stdout_mu);
 		return;
 	}
 
 	turn = request_turn(root);
+	i32 timeout_ms = request_timeout_ms(root);
+	i32 latency_ms = request_latency_ms(root);
 
 	bool parsed = parse_move_request(root, &state, &has_opponent);
 	struct search_result search_res = { 0 };
 	u64 search_nodes = 0;
 	bool did_search = false;
+	bool was_forced = false;
+	i32 budget_ms = 0;
+	double search_ms = 0.0;
 
 	if (parsed) {
-		move = choose_move(&state, has_opponent, &search_res, &search_nodes, &did_search);
-		if (has_opponent)
-			live_record_turn(root, &state, turn, search_res.score);
+		move = choose_move_budgeted(&state, has_opponent, t_accept_ns, timeout_ms, latency_ms,
+					    &search_res, &search_nodes, &did_search, &was_forced, &budget_ms,
+					    &search_ms);
 	}
 
+	/* Send HTTP response before logging/stdout so disk or stdio never adds move latency. */
 	resp = move_response_json(move);
 	send_json_response(client_fd, 200, "OK", resp);
 	cJSON_Delete(resp);
+	double total_ms = (double)(server_now_ns() - t_accept_ns) * 1e-6;
 
+	if (parsed && has_opponent)
+		live_record_turn(root, &state, turn, search_res.score);
+
+	pthread_mutex_lock(&g_stdout_mu);
 	if (parsed) {
 		printf("turn %d:\n", turn);
 		print_player_pos("you (white)", &state.white);
@@ -823,18 +971,23 @@ static void handle_move(int client_fd, char *body)
 			print_player_pos("opp (black)", &state.black);
 		print_gamestate(&state);
 		if (did_search) {
-			printf("  search: eval=%s depth=%d score=%d nodes=%llu threads=%d\n",
+			printf("  search: eval=%s depth=%d score=%d nodes=%llu threads=%d "
+			       "budget=%dms search=%.1fms total=%.1fms timeout=%dms lat=%dms\n",
 			       g_cfg.eval_label ? g_cfg.eval_label : (g_cfg.net ? "NNUE" : "HCE"),
 			       search_res.depth, search_res.score, (unsigned long long)search_nodes,
-			       search_get_threads());
+			       search_get_threads(), budget_ms, search_ms, total_ms, timeout_ms, latency_ms);
+		} else if (was_forced) {
+			printf("  forced: instant move (safe<=1) score=%d total=%.1fms timeout=%dms lat=%dms\n",
+			       search_res.score, total_ms, timeout_ms, latency_ms);
 		}
 		printf("  sending move \"%s\" (from ", move);
 		print_sq(state.white.head);
 		printf(")\n");
 	} else {
-		printf("turn %d: sending move \"%s\" (parse failed)\n", turn, move);
+		printf("turn %d: sending move \"%s\" (parse failed, total=%.1fms)\n", turn, move, total_ms);
 	}
 	fflush(stdout);
+	pthread_mutex_unlock(&g_stdout_mu);
 	cJSON_Delete(root);
 }
 
@@ -843,18 +996,20 @@ static void handle_end(int client_fd, char *body)
 	cJSON *root = cJSON_Parse(body ? body : "");
 	int turn = root ? request_turn(root) : -1;
 
+	send_response(client_fd, 200, "OK", "text/plain", "ok");
+
+	pthread_mutex_lock(&g_stdout_mu);
 	printf("=== GAME END === (turn %d)\n\n", turn);
 	fflush(stdout);
+	pthread_mutex_unlock(&g_stdout_mu);
 
 	if (root) {
 		live_flush_game(root);
 		cJSON_Delete(root);
 	}
-
-	send_response(client_fd, 200, "OK", "text/plain", "ok");
 }
 
-static void handle_request(int client_fd)
+static void handle_request(int client_fd, u64 t_accept_ns)
 {
 	char buffer[BUFFER_SIZE];
 	ssize_t bytes_read = recv_http_request(client_fd, buffer, sizeof(buffer));
@@ -879,12 +1034,26 @@ static void handle_request(int client_fd)
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/start") == 0) {
 		handle_start(client_fd, body);
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/move") == 0) {
-		handle_move(client_fd, body ? body : "");
+		handle_move(client_fd, body ? body : "", t_accept_ns);
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/end") == 0) {
 		handle_end(client_fd, body);
 	} else {
 		send_response(client_fd, 404, "Not Found", "text/plain", "Not Found");
 	}
+}
+
+struct client_task {
+	int fd;
+	u64 accept_ns;
+};
+
+static void *client_thread_main(void *arg)
+{
+	struct client_task task = *(struct client_task *)arg;
+	free(arg);
+	handle_request(task.fd, task.accept_ns);
+	close(task.fd);
+	return nullptr;
 }
 
 int start_server(const struct server_cfg *cfg)
@@ -901,6 +1070,7 @@ int start_server(const struct server_cfg *cfg)
 		g_cfg.threads = 1;
 	search_set_threads(g_cfg.threads);
 	search_set_contempt(g_cfg.contempt);
+	signal(SIGPIPE, SIG_IGN);
 
 	int server_fd = socket(AF_INET, SOCK_STREAM, 0);
 	int opt = 1;
@@ -923,7 +1093,7 @@ int start_server(const struct server_cfg *cfg)
 		return 1;
 	}
 
-	if (listen(server_fd, 16) < 0) {
+	if (listen(server_fd, 32) < 0) {
 		perror("listen");
 		close(server_fd);
 		return 1;
@@ -944,11 +1114,29 @@ int start_server(const struct server_cfg *cfg)
 		int client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_len);
 
 		if (client_fd < 0) {
+			if (errno == EINTR)
+				continue;
 			perror("accept");
 			continue;
 		}
 
-		handle_request(client_fd);
+		u64 t_accept_ns = server_now_ns();
+		struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+		setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+		struct client_task *task = malloc(sizeof(*task));
+		if (task) {
+			task->fd = client_fd;
+			task->accept_ns = t_accept_ns;
+			pthread_t tid;
+			if (pthread_create(&tid, nullptr, client_thread_main, task) == 0) {
+				pthread_detach(tid);
+				continue;
+			}
+			free(task);
+		}
+		handle_request(client_fd, t_accept_ns);
 		close(client_fd);
 	}
 

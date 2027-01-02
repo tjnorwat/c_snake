@@ -174,8 +174,9 @@ def run_one_job(args: argparse.Namespace) -> bool:
         ]
         if nnue_b_path is not None:
             cmd.extend(["--nnue-b", str(nnue_b_path.resolve())])
+        seed_offset = int(job.get("seed_offset", 0))
         if seed_path is not None:
-            cmd.extend(["--seed-file", str(seed_path)])
+            cmd.extend(["--seed-file", str(seed_path), "--seed-offset", str(seed_offset)])
 
         subprocess.run(cmd, check=True)
         raw = out_bin.read_bytes()
@@ -186,6 +187,7 @@ def run_one_job(args: argparse.Namespace) -> bool:
         job_meta["games"] = games
         job_meta["workers"] = workers
         job_meta["game_offset"] = 0
+        job_meta["seed_offset"] = seed_offset if seed_path is not None else 0
 
         if args.dry_run:
             print(f"dry-run: generated {len(raw) // 192} positions ({len(gz)} B gz, sha={raw_sha[:12]}...)")

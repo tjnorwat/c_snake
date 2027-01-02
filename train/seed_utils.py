@@ -141,8 +141,8 @@ def validate_seed_bytes(raw: bytes) -> tuple[bool, str, np.ndarray | None]:
         return False, "w_health out of [1,100]", None
     if np.any((seeds["b_health"] < 1) | (seeds["b_health"] > MAX_HEALTH)):
         return False, "b_health out of [1,100]", None
-    if np.any(seeds["w_dir"] >= 4) or np.any(seeds["b_dir"] >= 4):
-        return False, "dir out of [0,3]", None
+    if np.any(seeds["w_dir"] >= 5) or np.any(seeds["b_dir"] >= 5):
+        return False, "dir out of [0,4]", None
     if np.any(seeds["w_grow"] > 127) or np.any(seeds["b_grow"] > 127):
         return False, "grow out of [0,127]", None
     if np.any((seeds["outcome"] < -1) | (seeds["outcome"] > 2)):

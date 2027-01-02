@@ -29,6 +29,7 @@ def main() -> None:
     ap.add_argument("--food-boost-until-len", type=int, default=0)
     ap.add_argument("--record-min-len", type=int, default=0)
     ap.add_argument("--seed-file", type=Path, default=None)
+    ap.add_argument("--seed-offset", type=int, default=0)
     ap.add_argument("--save-seeds", type=Path, default=None)
     ap.add_argument("--save-seeds-min-len", type=int, default=30)
     ap.add_argument("--save-seeds-per-game", type=int, default=1)
@@ -96,6 +97,8 @@ def main() -> None:
             str(args.seed + w * 1000003),
             "--game-offset",
             str(offset),
+            "--seed-offset",
+            str(args.seed_offset),
             "--out",
             str(shard),
         ]

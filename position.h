@@ -5,7 +5,7 @@
 
 constexpr u8 MAX_SIZE = 128;
 constexpr u8 MAX_HEALTH = 100;
-constexpr u8 MAX_PSEUDO_MOVES = 3;
+constexpr u8 MAX_PSEUDO_MOVES = 4;
 
 constexpr i32 SCORE_MATE = 100000;
 constexpr i32 SCORE_INF = 1000000;
@@ -18,7 +18,7 @@ struct move_list {
 	u8 count;
 };
 
-extern struct move_list pseudo_moves[SQUARE_NB][DIR_NB];
+extern struct move_list pseudo_moves[SQUARE_NB][DIR_STATE_NB];
 
 struct player {
 	enum square body_ring[MAX_SIZE];
@@ -155,6 +155,8 @@ void do_move(struct gamestate *state, struct player *p, enum square move_sq);
 void do_turn(struct gamestate *state, struct joint_move m, struct undo_turn *u);
 void undo_turn(struct gamestate *state, const struct undo_turn *u);
 
+u8 gen_safe_moves(const struct gamestate *state, const struct player *self, const struct player *other,
+		  struct move_list *out);
 void gen_legal_moves(const struct gamestate *state, const struct player *self, const struct player *other,
 		     struct move_list *out);
 

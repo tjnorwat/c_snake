@@ -149,6 +149,7 @@ class CollectorState:
             st = json.loads(self.state_file.read_text(encoding="utf-8"))
             self.next_seed = int(st.get("next_seed", args.seed_start))
             self.next_game_offset = int(st.get("next_game_offset", 0))
+            self.next_seed_offset = int(st.get("next_seed_offset", 0))
             self.quarantined_shards = int(st.get("quarantined_shards", 0))
             self.wave_eval_sha256 = str(st.get("wave_eval_sha256", ""))
             self.wave_jobs_assigned = int(st.get("wave_jobs_assigned", 0))
@@ -161,6 +162,7 @@ class CollectorState:
         else:
             self.next_seed = args.seed_start
             self.next_game_offset = 0
+            self.next_seed_offset = 0
             self.quarantined_shards = 0
             self.wave_eval_sha256 = self.wave_sig_sha256
             self.wave_jobs_assigned = 0
@@ -183,6 +185,7 @@ class CollectorState:
                 {
                     "next_seed": self.next_seed,
                     "next_game_offset": self.next_game_offset,
+                    "next_seed_offset": self.next_seed_offset,
                     "quarantined_shards": self.quarantined_shards,
                     "wave_eval_sha256": self.wave_eval_sha256,
                     "wave_jobs_assigned": self.wave_jobs_assigned,
@@ -254,10 +257,13 @@ class CollectorState:
             return False, f"X-Job-Meta eval_b_sha256 not in configured pool: {eval_b_sha!r}"
         seed = job_meta.get("seed")
         games = job_meta.get("games")
+        seed_offset = job_meta.get("seed_offset", 0)
         if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
             return False, "X-Job-Meta missing valid non-negative integer seed"
         if not isinstance(games, int) or isinstance(games, bool) or games < 1:
             return False, "X-Job-Meta missing valid positive integer games"
+        if not isinstance(seed_offset, int) or isinstance(seed_offset, bool) or seed_offset < 0:
+            return False, "X-Job-Meta invalid seed_offset"
         return True, "ok"
 
     def resolve_contributor(self, token: str) -> str | None:
@@ -278,9 +284,12 @@ class CollectorState:
             game_offset = self.next_game_offset
             opp_name, opp_sha = self._pick_opp(job_idx)
             use_sp = self._job_uses_seed_pack(job_idx)
+            seed_offset = self.next_seed_offset if use_sp else 0
             if assign:
                 self.next_seed += 100000003
                 self.next_game_offset += self.job_games
+                if use_sp:
+                    self.next_seed_offset += self.job_games
                 self.wave_jobs_assigned += 1
                 self._save_locked()
             remaining = max(0, self.max_jobs - self.wave_jobs_completed) if self.max_jobs > 0 else None
@@ -293,6 +302,7 @@ class CollectorState:
                 "games": self.job_games,
                 "seed": seed,
                 "game_offset": game_offset,
+                "seed_offset": seed_offset,
                 "depth": self.depth,
                 "depth_hi": self.depth_hi,
                 "depth_hi_len": self.depth_hi_len,

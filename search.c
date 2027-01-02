@@ -192,10 +192,11 @@ static inline enum square tt_data_best_b(u64 d)
 
 static u64 zob_sq[ZOB_KIND_NB][SQUARE_NB];
 static u64 zob_head[2][SQUARE_NB];
-static u64 zob_dir[2][DIR_NB];
+static u64 zob_dir[2][DIR_STATE_NB];
 static u64 zob_health[2][MAX_HEALTH + 1];
 static u64 zob_length[2][MAX_SIZE + 1];
 static u64 zob_tail_stuck[2][2];
+static u64 zob_vac[2][MAX_SIZE + 1];
 
 static u64 splitmix64(u64 *state)
 {
@@ -228,12 +229,14 @@ void tt_init(void)
 	for (int side = 0; side < 2; side++) {
 		for (enum square sq = SQ_A1; sq < SQUARE_NB; sq++)
 			zob_head[side][sq] = splitmix64(&rng);
-		for (enum direction d = DIR_N; d < DIR_NB; d++)
+		for (u8 d = 0; d < DIR_STATE_NB; d++)
 			zob_dir[side][d] = splitmix64(&rng);
 		for (int h = 0; h <= MAX_HEALTH; h++)
 			zob_health[side][h] = splitmix64(&rng);
-		for (int len = 0; len <= MAX_SIZE; len++)
+		for (int len = 0; len <= MAX_SIZE; len++) {
 			zob_length[side][len] = splitmix64(&rng);
+			zob_vac[side][len] = splitmix64(&rng);
+		}
 		zob_tail_stuck[side][0] = splitmix64(&rng);
 		zob_tail_stuck[side][1] = splitmix64(&rng);
 	}
@@ -305,6 +308,7 @@ static void xor_player(u64 *key, const struct player *p, int side)
 	u8 tail_stuck = tail_vacates(p) ? 0 : 1;
 	i8 health = p->health;
 	u8 length = p->length;
+	int kind = side == 0 ? ZOB_WHITE_BODY : ZOB_BLACK_BODY;
 
 	if (health < 0)
 		health = 0;
@@ -313,11 +317,34 @@ static void xor_player(u64 *key, const struct player *p, int side)
 	if (length > MAX_SIZE)
 		length = MAX_SIZE;
 
-	xor_bb(key, &p->body, side == 0 ? ZOB_WHITE_BODY : ZOB_BLACK_BODY);
+	/*
+	 * Hash canonical (square, turns-to-vacate) for every occupied body segment.
+	 * Distinguishes body winding order and tail location (preventing TT aliases on
+	 * identical occupancy bitboards) while staying identical between engine grow>0
+	 * and Battlesnake API duplicated-tail representations.
+	 */
+	u8 idx = p->ring_tail;
+	u8 count = (u8)((p->ring_head - p->ring_tail) & (MAX_SIZE - 1));
+	for (u8 k = 0; k < count; k++) {
+		enum square sq = p->body_ring[idx];
+		u8 next = idx;
+		ring_next(&next);
+		if (sq < SQUARE_NB && bb_test_sq(&p->body, sq)) {
+			if (k + 1u == count || p->body_ring[next] != sq) {
+				i32 vac = (i32)k + 1 + (i32)p->grow;
+				if (vac > MAX_SIZE)
+					vac = MAX_SIZE;
+				u64 x = zob_sq[kind][sq] + zob_vac[side][vac];
+				x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+				*key ^= x ^ (x >> 27);
+			}
+		}
+		idx = next;
+	}
 
 	if (p->head < SQUARE_NB)
 		*key ^= zob_head[side][p->head];
-	if (p->dir < DIR_NB)
+	if (p->dir < DIR_STATE_NB)
 		*key ^= zob_dir[side][p->dir];
 
 	*key ^= zob_health[side][health];
@@ -508,7 +535,7 @@ static inline void order_moves(struct move_list *ml, enum square first, enum squ
 		u8 rem = (u8)(ml->count - placed);
 		u8 shift = (u8)(rot % rem);
 		if (shift > 0) {
-			enum square buf[DIR_NB];
+			enum square buf[MAX_PSEUDO_MOVES];
 			for (u8 i = 0; i < rem; i++)
 				buf[i] = ml->sq[placed + (i + shift) % rem];
 			for (u8 i = 0; i < rem; i++)
@@ -603,8 +630,15 @@ static inline bool term_score_c(const struct gamestate *state, i32 ply, i32 cont
 {
 	if (!terminal_score(state, ply, score))
 		return false;
-	if (*score == 0)
-		*score = -contempt;
+	if (*score == 0 && contempt != 0) {
+		if (contempt > 0) {
+			i32 bonus = ply < contempt - 1 ? ply : contempt - 1;
+			*score = -contempt + bonus;
+		} else {
+			i32 pen = ply < (-contempt) - 1 ? ply : (-contempt) - 1;
+			*score = -contempt - pen;
+		}
+	}
 	return true;
 }
 
@@ -854,8 +888,8 @@ static i32 solve_matrix_nash(const i32 m[MAX_PSEUDO_MOVES][MAX_PSEUDO_MOVES], u8
 }
 
 static enum square root_search_ex(struct gamestate *state, i32 depth, enum square prev_best, i32 alpha_in,
-				  i32 beta_in, i32 rot, i32 *out_score, struct search_ctx *ctx,
-				  const struct nnue_accumulator *acc)
+				  i32 beta_in, i32 rot, i32 *out_score, bool *out_partial_improved,
+				  struct search_ctx *ctx, const struct nnue_accumulator *acc)
 {
 	struct move_list wmoves = { 0 }, bmoves = { 0 };
 	struct undo_turn undo;
@@ -865,12 +899,16 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 	enum square best_b = SQ_NONE;
 	i32 dummy_score = 0;
 	i32 best = -SCORE_INF;
+	i64 best_reply_sum = INT64_MIN;
 	i32 alpha = alpha_in;
 	i32 beta = beta_in;
 	bool use_nash = (ctx->flags & SEARCH_NASH_ROOT) != 0 && alpha_in <= -SCORE_INF &&
 			beta_in >= SCORE_INF;
 	i32 nash_mat[MAX_PSEUDO_MOVES][MAX_PSEUDO_MOVES] = { 0 };
 	u64 key = hash_gamestate(state);
+
+	if (out_partial_improved)
+		*out_partial_improved = false;
 
 	(void)tt_probe(key, depth + 128, alpha, beta, 0, (ctx->flags & SEARCH_TT_REUSE) != 0, &dummy_score,
 		       &tt_w, &tt_b);
@@ -899,6 +937,7 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 		enum square w_sq = wmoves.sq[wi];
 		const enum square *b_seq = bmoves.sq;
 		enum square b_ord[MAX_PSEUDO_MOVES];
+		bool loss_tie_mode = !use_nash && (best <= -MATE_BOUND);
 		bool can_cut_b = !use_nash &&
 				 (wi > 0 || ((ctx->flags & SEARCH_ROOT_FL_CUT) && alpha > -SCORE_INF));
 		if (use_h2h && can_cut_b && bmoves.count > 1) {
@@ -910,10 +949,12 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 		}
 
 		i32 worst = SCORE_INF;
+		i64 reply_sum = 0;
 		enum square worst_b = bmoves.count ? b_seq[0] : SQ_NONE;
 
 		if (bmoves.count == 0) {
 			worst = SCORE_MATE - 1;
+			reply_sum = worst;
 		} else {
 			for (u8 bi = 0; bi < bmoves.count; bi++) {
 				enum square b_sq = b_seq[bi];
@@ -943,7 +984,7 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 							   ((use_min_beta && worst < beta && worst > alpha) ?
 								    worst :
 								    beta);
-					if (use_root_pvs && wi > 0 && child_b > child_a + 1) {
+					if (use_root_pvs && !loss_tie_mode && wi > 0 && child_b > child_a + 1) {
 						score = maximin_ex(state, depth - 1, child_a, child_a + 1, 1,
 								   0, ctx, &child_acc);
 						if (!ctx->aborted && score > child_a && score < child_b)
@@ -956,16 +997,19 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 				}
 				undo_turn(state, &undo);
 
-				if (ctx->aborted)
+				if (ctx->aborted) {
+					*out_score = best;
 					return best_move;
+				}
 
 				if (use_nash)
 					nash_mat[wi][bi] = score;
+				reply_sum += (i64)score;
 				if (score < worst) {
 					worst = score;
 					worst_b = b_sq;
 				}
-				if (can_cut_b && worst <= alpha) {
+				if (can_cut_b && (loss_tie_mode ? (worst < alpha) : (worst <= alpha))) {
 					ctx->killer_b[0] = b_sq;
 					hist_bump(ctx->hist_b, b_sq, depth);
 					break;
@@ -973,10 +1017,13 @@ static enum square root_search_ex(struct gamestate *state, i32 depth, enum squar
 			}
 		}
 
-		if (worst > best) {
+		if (worst > best || (loss_tie_mode && worst == best && reply_sum > best_reply_sum)) {
+			if (wi > 0 && worst > best && worst > alpha_in && out_partial_improved)
+				*out_partial_improved = true;
 			best = worst;
 			best_move = w_sq;
 			best_b = worst_b;
+			best_reply_sum = reply_sum;
 		}
 		if (!use_nash) {
 			alpha = max_i32(alpha, best);
@@ -1042,6 +1089,7 @@ static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 
 
 		i32 score = 0;
 		enum square move = SQ_NONE;
+		bool partial_improved = false;
 		ctx.node_limit = (tid == 0 && depth >= 2) ? node_limit : 0;
 		ctx.deadline_ns = (tid > 0 || depth >= 2) ? deadline_ns : 0;
 		ctx.stop_flag = (tid > 0 || depth >= 2) ? stop_flag : nullptr;
@@ -1059,8 +1107,10 @@ static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 
 			i32 beta = result.score + delta;
 
 			for (;;) {
+				partial_improved = false;
 				move = root_search_ex(state, depth, result.best_move, alpha, beta, tid,
-						      &score, &ctx, net ? &root_acc : nullptr);
+						      &score, &partial_improved, &ctx,
+						      net ? &root_acc : nullptr);
 				if (ctx.aborted)
 					break;
 				if (score <= alpha && alpha > -SCORE_INF) {
@@ -1075,10 +1125,15 @@ static struct search_result run_worker_id(i32 tid, struct gamestate *state, i32 
 			}
 		} else {
 			move = root_search_ex(state, depth, result.best_move, -SCORE_INF, SCORE_INF, tid,
-					      &score, &ctx, net ? &root_acc : nullptr);
+					      &score, &partial_improved, &ctx, net ? &root_acc : nullptr);
 		}
-		if (ctx.aborted)
+		if (ctx.aborted) {
+			if (partial_improved && move != SQ_NONE) {
+				result.best_move = move;
+				result.score = score;
+			}
 			break;
+		}
 
 		result.best_move = move;
 		result.score = score;

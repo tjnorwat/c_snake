@@ -65,6 +65,8 @@ def spot_check_shard(
             str(int(job["seed"]) + 0 * 1000003),
             "--game-offset",
             "0",
+            "--seed-offset",
+            str(int(job.get("seed_offset", 0))),
             "--nnue",
             str(nnue_path),
             "--out",

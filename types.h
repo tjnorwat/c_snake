@@ -47,7 +47,10 @@ enum direction : u8 {
 	DIR_S,
 	DIR_W,
 	DIR_NB,
+	DIR_NONE = DIR_NB,
 };
+
+constexpr u8 DIR_STATE_NB = 5;
 
 // so we can use for loop correctly
 enum rank : i8 {

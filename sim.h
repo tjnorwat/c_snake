@@ -130,8 +130,8 @@ static inline bool sim_fill_seed(struct seed_position *s, const struct gamestate
 	s->b_body_n = bn;
 	s->w_health = gs->white.health;
 	s->b_health = gs->black.health;
-	s->w_dir = (u8)(gs->white.dir < DIR_NB ? gs->white.dir : DIR_N);
-	s->b_dir = (u8)(gs->black.dir < DIR_NB ? gs->black.dir : DIR_N);
+	s->w_dir = (u8)(gs->white.dir < DIR_STATE_NB ? gs->white.dir : DIR_NONE);
+	s->b_dir = (u8)(gs->black.dir < DIR_STATE_NB ? gs->black.dir : DIR_NONE);
 	s->w_grow = gs->white.grow;
 	s->b_grow = gs->black.grow;
 	s->outcome = outcome;
@@ -143,7 +143,7 @@ static inline bool sim_unpack_player_seed(struct player *p, const u8 body[MAX_SI
 					  i8 health, u8 dir, u8 grow)
 {
 	if (n < 1 || n > MAX_SIZE || len < 1 || len > SQUARE_NB || health < 1 || health > MAX_HEALTH ||
-	    dir >= DIR_NB || grow > 127)
+	    dir >= DIR_STATE_NB || grow > 127)
 		return false;
 	init_player(p);
 	if (body[0] >= SQUARE_NB)
@@ -165,7 +165,7 @@ static inline bool sim_unpack_player_seed(struct player *p, const u8 body[MAX_SI
 	}
 	p->length = len;
 	p->health = health;
-	p->dir = (enum direction)dir;
+	p->dir = all_head_from_tail ? DIR_NONE : (enum direction)dir;
 	p->grow = grow;
 	return true;
 }
@@ -231,39 +231,70 @@ static inline void sim_place_food_random(struct gamestate *gs, struct sim_rng *r
 	}
 }
 
-static inline void sim_place_start_food(struct gamestate *gs, enum square start)
+/*
+ * Official Battlesnake Standard 11x11 starting food placement:
+ * 1 food diagonally adjacent to each snake, never strictly closer to center (F6)
+ * and never on a board corner (A1/A11/K1/K11) -> exact 2 valid outer diagonals per spawn.
+ */
+static inline void sim_place_start_food(struct gamestate *gs, enum square start, struct sim_rng *rng)
 {
+	enum square cands[4];
+	u32 nc = 0;
 	i32 f = (i32)file_of(start);
 	i32 r = (i32)rank_of(start);
-	i32 df = f < FILE_F ? 1 : -1;
-	i32 dr = r < RANK_6 ? 1 : -1;
-	enum square cand = make_sq((enum rank)(r + dr), (enum file)(f + df));
+	i32 d_start = (f > FILE_F ? f - FILE_F : FILE_F - f) + (r > RANK_6 ? r - RANK_6 : RANK_6 - r);
 
-	if (cand < SQUARE_NB && cand != gs->white.head && cand != gs->black.head)
-		bb_set_sq(&gs->food, cand);
+	for (i32 df = -1; df <= 1; df += 2) {
+		for (i32 dr = -1; dr <= 1; dr += 2) {
+			i32 nf = f + df;
+			i32 nr = r + dr;
+			if (nf < 0 || nf >= FILE_NB || nr < 0 || nr >= RANK_NB)
+				continue;
+			/* Exclude the 4 outer board corners (matches standard.go placeFoodFixed). */
+			if ((nf == 0 || nf == FILE_NB - 1) && (nr == 0 || nr == RANK_NB - 1))
+				continue;
+			i32 d_food = (nf > FILE_F ? nf - FILE_F : FILE_F - nf) +
+				     (nr > RANK_6 ? nr - RANK_6 : RANK_6 - nr);
+			if (d_food < d_start)
+				continue;
+			enum square sq = make_sq((enum rank)nr, (enum file)nf);
+			if (sq == gs->white.head || sq == gs->black.head || bb_test_sq(&gs->food, sq))
+				continue;
+			cands[nc++] = sq;
+		}
+	}
+
+	if (nc > 0)
+		bb_set_sq(&gs->food, cands[sim_rng_below(rng, nc)]);
 }
 
-/* Standard 11x11 Battlesnake spawn points (8 symmetric positions). */
+/*
+ * Standard 11x11 Battlesnake Duels opening:
+ * 50% corner-vs-corner, 50% edge-vs-edge (never corner-vs-edge),
+ * stacked turn-0 snakes with all 4 moves legal (DIR_NONE),
+ * plus 1 outer-diagonal food per snake and center food at F6.
+ */
 static inline void sim_init_opening(struct gamestate *gs, struct sim_rng *rng)
 {
-	static const enum square spawns[8] = {
-		SQ_B2, SQ_B6, SQ_B10, SQ_F2, SQ_F10, SQ_J2, SQ_J6, SQ_J10,
+	static const enum square corner_spawns[4] = {
+		SQ_B2, SQ_B10, SQ_J2, SQ_J10,
 	};
-	u32 wi = sim_rng_below(rng, 8);
-	u32 bi = sim_rng_below(rng, 7);
+	static const enum square edge_spawns[4] = {
+		SQ_B6, SQ_F2, SQ_F10, SQ_J6,
+	};
+	const enum square *pool = sim_rng_below(rng, 2) == 0 ? corner_spawns : edge_spawns;
+	u32 wi = sim_rng_below(rng, 4);
+	u32 bi = sim_rng_below(rng, 3);
 
 	if (bi >= wi)
 		bi++;
 
 	init_gamestate(gs);
-	set_player_sq(&gs->white, spawns[wi]);
-	gs->white.dir = (enum direction)sim_rng_below(rng, DIR_NB);
-	set_player_sq(&gs->black, spawns[bi]);
-	gs->black.dir = (enum direction)sim_rng_below(rng, DIR_NB);
+	set_player_sq(&gs->white, pool[wi]);
+	set_player_sq(&gs->black, pool[bi]);
 
-	/* Mirror standard Battlesnake opening food: 1 near each snake + center F6. */
-	sim_place_start_food(gs, spawns[wi]);
-	sim_place_start_food(gs, spawns[bi]);
+	sim_place_start_food(gs, pool[wi], rng);
+	sim_place_start_food(gs, pool[bi], rng);
 	if (gs->white.head != SQ_F6 && gs->black.head != SQ_F6)
 		bb_set_sq(&gs->food, SQ_F6);
 }
@@ -304,7 +335,8 @@ static inline enum square sim_pick_move_timed(const struct gamestate *gs, int si
 
 	if (res.best_move == SQ_NONE) {
 		const struct player *p = side == 0 ? &gs->white : &gs->black;
-		const struct move_list *pseudo = &pseudo_moves[p->head][p->dir];
+		enum direction d = p->dir < DIR_STATE_NB ? p->dir : DIR_NONE;
+		const struct move_list *pseudo = &pseudo_moves[p->head][d];
 
 		return pseudo->count ? pseudo->sq[0] : p->head;
 	}

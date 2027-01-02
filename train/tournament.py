@@ -12,6 +12,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 RESULT_RE = re.compile(r"result:\s+A W=(\d+)\s+D=(\d+)\s+L=(\d+)\s+score=([0-9.]+)%")
+DRAWS_PENT_RE = re.compile(
+    r"draws:\s+death=(\d+)\s+cap=(\d+)\s+\|\s+pentanomial:\s+WW=(\d+)\s+WD=(\d+)\s+DD/WL=(\d+)\s+LD=(\d+)\s+LL=(\d+)"
+)
 TURNS_RE = re.compile(r"avg turns:\s+([0-9.]+)")
 SPEED_A_RE = re.compile(r"A speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
 SPEED_B_RE = re.compile(r"B speed:\s+(\d+) nodes/move,\s+(\d+) nodes/s")
@@ -52,13 +55,30 @@ def fit_elo(names: list[str], wins: list[list[float]], games: list[list[int]], a
     return {names[i]: max(-1000.0, min(1000.0, ratings[i] - base)) for i in range(n)}
 
 
-def calibrate_nps(bin_path: str, path: str, seed: int) -> int:
-    cmd = [bin_path, "--a", path, "--bench", "--depth", "20", "--nodes", "12000", "--seed", str(seed)]
-    proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    m = BENCH_NPS_RE.search(proc.stdout)
-    if not m:
-        raise RuntimeError(f"Could not parse bench output for {path}:\n{proc.stdout}")
-    return int(m.group(1))
+def calibrate_nps(bin_path: str, path: str, seed: int, threads: int = 1, repeats: int = 3) -> int:
+    vals: list[int] = []
+    for _ in range(repeats):
+        cmd = [
+            bin_path,
+            "--a",
+            path,
+            "--bench",
+            "--depth",
+            "20",
+            "--nodes",
+            "12000",
+            "--threads",
+            str(threads),
+            "--seed",
+            str(seed),
+        ]
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        m = BENCH_NPS_RE.search(proc.stdout)
+        if not m:
+            raise RuntimeError(f"Could not parse bench output for {path}:\n{proc.stdout}")
+        vals.append(int(m.group(1)))
+    vals.sort()
+    return vals[len(vals) // 2]
 
 
 def run_arena_shard(
@@ -72,7 +92,9 @@ def run_arena_shard(
     time_ms: int,
     max_turns: int,
     seed: int,
-) -> tuple[int, int, int, float, int, int, int, int, int]:
+    threads: int = 1,
+    contempt: int = 0,
+) -> tuple[int, int, int, float, int, int, int, int, int, int, int, int, int, int, int, int]:
     cmd = [
         bin_path,
         "--a",
@@ -89,6 +111,12 @@ def run_arena_shard(
         str(nodes_b),
         "--time-ms",
         str(time_ms),
+        "--threads",
+        str(threads),
+        "--contempt-a",
+        str(contempt),
+        "--contempt-b",
+        str(contempt),
         "--max-turns",
         str(max_turns),
         "--seed",
@@ -99,13 +127,18 @@ def run_arena_shard(
     if not m:
         raise RuntimeError(f"Could not parse arena output:\n{proc.stdout}")
     aw, dr, al = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    mp = DRAWS_PENT_RE.search(proc.stdout)
+    if mp:
+        dd_d, cap_d, ww, wd, ddwl, ld, ll = (int(mp.group(k)) for k in range(1, 8))
+    else:
+        dd_d, cap_d, ww, wd, ddwl, ld, ll = dr, 0, 0, 0, 0, 0, 0
     mt = TURNS_RE.search(proc.stdout)
     avg_turns = float(mt.group(1)) if mt else 0.0
     sa = SPEED_A_RE.search(proc.stdout)
     sb = SPEED_B_RE.search(proc.stdout)
     anpm, anps = (int(sa.group(1)), int(sa.group(2))) if sa else (0, 0)
     bnpm, bnps = (int(sb.group(1)), int(sb.group(2))) if sb else (0, 0)
-    return aw, dr, al, avg_turns, games, anpm, anps, bnpm, bnps
+    return aw, dr, al, avg_turns, games, anpm, anps, bnpm, bnps, dd_d, cap_d, ww, wd, ddwl, ld, ll
 
 
 def main() -> None:
@@ -127,7 +160,9 @@ def main() -> None:
         action="store_true",
         help="Play only contenders[1:] vs contenders[0] instead of full round-robin",
     )
-    ap.add_argument("--max-turns", type=int, default=400)
+    ap.add_argument("--max-turns", type=int, default=1000)
+    ap.add_argument("--threads", type=int, default=1, help="Search threads per arena process")
+    ap.add_argument("--contempt", type=int, default=0, help="Contempt for both players")
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument(
         "--workers",
@@ -148,6 +183,8 @@ def main() -> None:
     cpus = os.cpu_count() or 4
     if args.workers > 0:
         workers = args.workers
+    elif args.threads > 1:
+        workers = max(1, cpus // args.threads)
     elif args.time_ms > 0:
         workers = max(1, min(8, cpus // 3))
     else:
@@ -160,9 +197,9 @@ def main() -> None:
 
     node_budgets = [args.nodes] * n
     if args.calibrate_ms > 0.0:
-        print(f"calibrating per-contender budgets for {args.calibrate_ms:.1f} ms equivalent:", flush=True)
+        print(f"calibrating per-contender budgets for {args.calibrate_ms:.1f} ms equivalent (3x median, shared seed):", flush=True)
         for i in range(n):
-            nps = calibrate_nps(args.bin, paths[i], args.seed + 90000 + i * 31)
+            nps = calibrate_nps(args.bin, paths[i], args.seed + 90000, threads=args.threads)
             bud = max(100, int(round(nps * args.calibrate_ms / 1000.0)))
             node_budgets[i] = bud
             print(f"  {names[i]}: {nps:,} nps -> {bud:,} nodes/move", flush=True)
@@ -220,8 +257,8 @@ def main() -> None:
         match_shard_counts[(i, j)] = cnt
 
     match_agg: dict[tuple[int, int], list[float]] = {
-        k: [0.0] * 9 for k in match_order
-    }  # aw, dr, al, turns_sum, g_sum, anpm_wt, anps_wt, bnpm_wt, bnps_wt
+        k: [0.0] * 16 for k in match_order
+    }  # aw, dr, al, turns_sum, g_sum, anpm_wt, anps_wt, bnpm_wt, bnps_wt, dd_d, cap_d, ww, wd, ddwl, ld, ll
     match_done: dict[tuple[int, int], int] = {k: 0 for k in match_order}
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -238,12 +275,14 @@ def main() -> None:
                 args.time_ms,
                 args.max_turns,
                 s_seed,
+                args.threads,
+                args.contempt,
             ): (i, j)
             for i, j, g_shard, s_seed in jobs
         }
         for fut in as_completed(futs):
             i, j = futs[fut]
-            aw, dr, al, avg_t, gs, anpm, anps, bnpm, bnps = fut.result()
+            aw, dr, al, avg_t, gs, anpm, anps, bnpm, bnps, dd_d, cap_d, ww, wd, ddwl, ld, ll = fut.result()
             wt = max(1.0, avg_t * gs)
             agg = match_agg[(i, j)]
             agg[0] += aw
@@ -255,16 +294,32 @@ def main() -> None:
             agg[6] += anps * wt
             agg[7] += bnpm * wt
             agg[8] += bnps * wt
+            agg[9] += dd_d
+            agg[10] += cap_d
+            agg[11] += ww
+            agg[12] += wd
+            agg[13] += ddwl
+            agg[14] += ld
+            agg[15] += ll
             match_done[(i, j)] += 1
             if match_done[(i, j)] == match_shard_counts[(i, j)]:
                 tw, td, tl = int(agg[0]), int(agg[1]), int(agg[2])
                 tg = max(1, tw + td + tl)
                 sc = (tw + 0.5 * td) / tg
-                ci95 = 1.96 * math.sqrt(sc * (1.0 - sc) / tg)
+                pent = [int(agg[15]), int(agg[14]), int(agg[13]), int(agg[12]), int(agg[11])]
+                n_pairs = sum(pent)
+                if n_pairs > 1:
+                    var_p = sum(pent[k] * (0.25 * k - sc) ** 2 for k in range(5))
+                    se = math.sqrt(var_p / (n_pairs * (n_pairs - 1)))
+                else:
+                    se = math.sqrt(sc * (1.0 - sc) / tg)
+                ci95 = 1.96 * se
+                z = (sc - 0.5) / se if se > 0.0 else 0.0
                 at = agg[3] / max(1.0, agg[4])
                 print(
                     f"  {names[i]} vs {names[j]}: W={tw} D={td} L={tl} "
-                    f"({100.0 * sc:.2f}% +/- {100.0 * ci95:.2f}%, avg_turns={at:.1f})",
+                    f"({100.0 * sc:.2f}% +/- {100.0 * ci95:.2f}%, z={z:+.2f}, "
+                    f"cap_d={int(agg[10])}, avg_turns={at:.1f})",
                     flush=True,
                 )
 

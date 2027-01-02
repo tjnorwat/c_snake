@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,6 +268,14 @@ static void test_bounds_and_pseudo_moves(void)
 	CHECK(move_list_contains(ml, SQ_E6));
 	CHECK(!move_list_contains(ml, SQ_F5));
 
+	/* Turn-0 DIR_NONE: all orthogonal neighbors legal (4 interior, 3 edge, 2 corner). */
+	ml = &pseudo_moves[SQ_F6][DIR_NONE];
+	CHECK(ml->count == 4, " count=%u", ml->count);
+	CHECK(move_list_contains(ml, SQ_F7) && move_list_contains(ml, SQ_G6) &&
+	      move_list_contains(ml, SQ_F5) && move_list_contains(ml, SQ_E6));
+	CHECK(pseudo_moves[SQ_A1][DIR_NONE].count == 2);
+	CHECK(pseudo_moves[SQ_F1][DIR_NONE].count == 3);
+
 	/* No square/direction emits out-of-bounds or reverse. */
 	for (enum square sq = SQ_A1; sq < SQUARE_NB; sq++) {
 		for (enum direction d = DIR_N; d < DIR_NB; d++) {
@@ -402,14 +414,14 @@ static void test_default_direction(void)
 	CHECK(dir_from_step(SQ_E6, SQ_F6) == DIR_E);
 	CHECK(dir_from_step(SQ_G6, SQ_F6) == DIR_W);
 
-	/* Single segment -> DIR_N */
+	/* Single segment -> DIR_NONE (all 4 moves legal) */
 	s = cJSON_Parse("{\"body\":[{\"x\":2,\"y\":2}],\"health\":100,\"length\":1}");
-	CHECK(load_snake(&p, s, 0) && p.dir == DIR_N, " dir=%d", p.dir);
+	CHECK(load_snake(&p, s, 0) && p.dir == DIR_NONE, " dir=%d", p.dir);
 	cJSON_Delete(s);
 
-	/* Stacked start segments -> DIR_N */
+	/* Stacked start segments -> DIR_NONE (all 4 moves legal on turn 0) */
 	s = cJSON_Parse("{\"body\":[{\"x\":2,\"y\":2},{\"x\":2,\"y\":2},{\"x\":2,\"y\":2}],\"health\":100,\"length\":3}");
-	CHECK(load_snake(&p, s, 0) && p.dir == DIR_N, " dir=%d", p.dir);
+	CHECK(load_snake(&p, s, 0) && p.dir == DIR_NONE, " dir=%d", p.dir);
 	cJSON_Delete(s);
 
 	/* Neck below head -> DIR_N; neck right of head -> DIR_W */
@@ -2474,6 +2486,217 @@ static void test_seed_roundtrip_and_live_log(void)
 	rmdir(dir);
 }
 
+/* Zobrist hash must distinguish different body winding orders sharing the same occupancy bitboard. */
+static void test_hash_distinguishes_body_order(void)
+{
+	struct gamestate g1, g2;
+	/* Same head (F6), neck (F5), dir (N), length (6), health (80), body bitboard {F5,G5,G6,H6,H5},
+	 * but different tail squares (H5 vs G6) and winding order -> distinct future vacates! */
+	const enum square w1[] = { SQ_F6, SQ_F5, SQ_G5, SQ_G6, SQ_H6, SQ_H5 };
+	const enum square w2[] = { SQ_F6, SQ_F5, SQ_G5, SQ_H5, SQ_H6, SQ_G6 };
+	const enum square b_far[] = { SQ_A10, SQ_A11, SQ_B11 };
+
+	init_gamestate(&g1);
+	make_snake(&g1.white, w1, 6, 80, 0);
+	make_snake(&g1.black, b_far, 3, 80, 0);
+
+	init_gamestate(&g2);
+	make_snake(&g2.white, w2, 6, 80, 0);
+	make_snake(&g2.black, b_far, 3, 80, 0);
+
+	CHECK(g1.white.body.lo == g2.white.body.lo && g1.white.body.hi == g2.white.body.hi);
+	CHECK(g1.white.head == g2.white.head && g1.white.dir == g2.white.dir);
+	CHECK(hash_gamestate(&g1) != hash_gamestate(&g2),
+	      " identical body bitboard with different tail/order must NOT collide in TT");
+}
+
+/* Turn-0 stacked snakes (set_player_sq, load_snake, legacy seed) expose all 4 orthogonal moves. */
+static void test_turn0_four_legal_moves(void)
+{
+	struct gamestate gs, rt;
+	struct move_list ml;
+
+	init_gamestate(&gs);
+	set_player_sq(&gs.white, SQ_B2);
+	set_player_sq(&gs.black, SQ_J10);
+	CHECK(gs.white.dir == DIR_NONE && gs.black.dir == DIR_NONE);
+	gen_legal_moves(&gs, &gs.white, &gs.black, &ml);
+	CHECK(ml.count == 4, " expected 4 turn-0 moves from B2, got=%u", ml.count);
+	CHECK(move_list_contains(&ml, SQ_B3) && move_list_contains(&ml, SQ_C2) &&
+	      move_list_contains(&ml, SQ_B1) && move_list_contains(&ml, SQ_A2));
+
+	/* Legacy seed with stacked turn-0 body and old dir=DIR_N normalizes to DIR_NONE on load. */
+	struct seed_position sp;
+	sim_fill_seed(&sp, &gs, 0, 0, 0, 0);
+	sp.w_dir = DIR_N;
+	sp.b_dir = DIR_S;
+	CHECK(sim_load_seed(&rt, &sp));
+	CHECK(rt.white.dir == DIR_NONE && rt.black.dir == DIR_NONE);
+	gen_legal_moves(&rt, &rt.white, &rt.black, &ml);
+	CHECK(ml.count == 4, " expected 4 moves from normalized legacy seed, got=%u", ml.count);
+}
+
+/* sim_init_opening matches official Battlesnake Standard 11x11 duel spawns and starting food. */
+static void test_sim_init_opening_matches_battlesnake(void)
+{
+	struct sim_rng rng = { .s = 0x123456789abcdef1ULL };
+	int n_corner = 0, n_edge = 0;
+
+	for (int i = 0; i < 400; i++) {
+		struct gamestate gs;
+		sim_init_opening(&gs, &rng);
+
+		CHECK(gs.white.dir == DIR_NONE && gs.black.dir == DIR_NONE);
+		CHECK(gs.white.length == 3 && gs.black.length == 3);
+		CHECK(gs.white.health == 100 && gs.black.health == 100);
+		CHECK(gs.white.head != gs.black.head);
+
+		bool wc = (gs.white.head == SQ_B2 || gs.white.head == SQ_B10 ||
+			   gs.white.head == SQ_J2 || gs.white.head == SQ_J10);
+		bool bc = (gs.black.head == SQ_B2 || gs.black.head == SQ_B10 ||
+			   gs.black.head == SQ_J2 || gs.black.head == SQ_J10);
+		bool we = (gs.white.head == SQ_B6 || gs.white.head == SQ_F2 ||
+			   gs.white.head == SQ_F10 || gs.white.head == SQ_J6);
+		bool be = (gs.black.head == SQ_B6 || gs.black.head == SQ_F2 ||
+			   gs.black.head == SQ_F10 || gs.black.head == SQ_J6);
+		CHECK((wc && bc) || (we && be), " invalid spawn pair w=%d b=%d",
+		      gs.white.head, gs.black.head);
+		if (wc)
+			n_corner++;
+		else
+			n_edge++;
+
+		/* Exact 3 foods: center F6 + 1 valid outer diagonal per snake (not corner, not closer to center). */
+		int fcnt = __builtin_popcountll(gs.food.lo) + __builtin_popcountll(gs.food.hi);
+		CHECK(fcnt == 3, " food_cnt=%d", fcnt);
+		CHECK(bb_test_sq(&gs.food, SQ_F6));
+
+		enum square heads[2] = { gs.white.head, gs.black.head };
+		for (int s = 0; s < 2; s++) {
+			int hx = (int)file_of(heads[s]);
+			int hy = (int)rank_of(heads[s]);
+			int h_dist = (hx > 5 ? hx - 5 : 5 - hx) + (hy > 5 ? hy - 5 : 5 - hy);
+			int found = 0;
+			const int dxy[4][2] = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } };
+			for (int k = 0; k < 4; k++) {
+				int fx = hx + dxy[k][0];
+				int fy = hy + dxy[k][1];
+				enum square fsq = sq_from_xy(fx, fy);
+				if (fsq == SQ_NONE || !bb_test_sq(&gs.food, fsq))
+					continue;
+				bool is_corner = (fx == 0 || fx == 10) && (fy == 0 || fy == 10);
+				int f_dist = (fx > 5 ? fx - 5 : 5 - fx) + (fy > 5 ? fy - 5 : 5 - fy);
+				CHECK(!is_corner, " starting food placed on board corner (%d,%d)", fx, fy);
+				CHECK(f_dist >= h_dist, " starting food closer to center (%d,%d)", fx, fy);
+				found++;
+			}
+			CHECK(found == 1, " expected 1 outer-diag food for head=%d got=%d", heads[s], found);
+		}
+	}
+	CHECK(n_corner > 120 && n_edge > 120, " skewed spawn classes corner=%d edge=%d", n_corner, n_edge);
+}
+
+/* Ply-discounted draw contempt, latency-aware move budgeting, and instant forced-move response. */
+static void test_contempt_budget_and_forced_move(void)
+{
+	struct gamestate gs;
+	const enum square w_draw[] = { SQ_B2, SQ_B1 };
+	const enum square b_draw[] = { SQ_J10, SQ_J11 };
+	u64 nodes = 0;
+
+	/* Mutual starvation at ply=1 vs ply=2 verifies ply-discounted draw contempt through search. */
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_draw, 2, 1, 0);
+	make_snake(&gs.black, b_draw, 2, 1, 0);
+	search_set_contempt(0);
+	struct search_result r1_0 = iterative_deepening_ex(&gs, 2, nullptr, &nodes, 0);
+	search_set_contempt(80);
+	struct search_result r1_p = iterative_deepening_ex(&gs, 2, nullptr, &nodes, 0);
+	search_set_contempt(-80);
+	struct search_result r1_n = iterative_deepening_ex(&gs, 2, nullptr, &nodes, 0);
+	CHECK(r1_0.score == 0, " ply1 c=0 got=%d", r1_0.score);
+	CHECK(r1_p.score == -79, " ply1 c=+80 got=%d", r1_p.score);
+	CHECK(r1_n.score == 79, " ply1 c=-80 got=%d", r1_n.score);
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_draw, 2, 2, 0);
+	make_snake(&gs.black, b_draw, 2, 2, 0);
+	search_set_contempt(0);
+	struct search_result r2_0 = iterative_deepening_ex(&gs, 3, nullptr, &nodes, 0);
+	search_set_contempt(80);
+	struct search_result r2_p = iterative_deepening_ex(&gs, 3, nullptr, &nodes, 0);
+	search_set_contempt(-80);
+	struct search_result r2_n = iterative_deepening_ex(&gs, 3, nullptr, &nodes, 0);
+	search_set_contempt(0);
+	CHECK(r2_0.score == 0, " ply2 c=0 got=%d", r2_0.score);
+	CHECK(r2_p.score == -78 && r2_p.score > r1_p.score, " ply2 c=+80 got=%d", r2_p.score);
+	CHECK(r2_n.score == 78 && r2_n.score < r1_n.score, " ply2 c=-80 got=%d", r2_n.score);
+
+	/* Latency-aware budget capping. */
+	CHECK(compute_move_budget_ms(300, 500, 40, 2) == 300);
+	CHECK(compute_move_budget_ms(300, 500, 200, 10) == 200); /* 500 - (200+90) - 10 */
+	CHECK(compute_move_budget_ms(300, 500, 450, 20) == 15);  /* floored at 15ms */
+	CHECK(compute_move_budget_ms(300, 250, 50, 5) == 105);   /* 250 - 140 - 5 */
+
+	/* Forced single safe move replies immediately without search. */
+	init_gamestate(&gs);
+	const enum square w_one[] = { SQ_A1, SQ_A2, SQ_A3 };
+	const enum square b_far[] = { SQ_J10, SQ_J11, SQ_I11 };
+	make_snake(&gs.white, w_one, 3, 50, 0);
+	make_snake(&gs.black, b_far, 3, 50, 0);
+	struct move_list ml;
+	CHECK(gen_safe_moves(&gs, &gs.white, &gs.black, &ml) == 1 && ml.sq[0] == SQ_B1);
+
+	struct search_result sr = { .best_move = SQ_NONE, .score = 123, .depth = 9 };
+	bool searched = true, forced = false;
+	i32 bud = -1;
+	double sms = -1.0;
+	nodes = 999;
+	const char *mv = choose_move_budgeted(&gs, true, server_now_ns(), 500, 20, &sr, &nodes, &searched,
+					      &forced, &bud, &sms);
+	CHECK(forced && !searched && strcmp(mv, "right") == 0 && nodes == 0 && sr.depth == 0,
+	      " mv=%s forced=%d searched=%d nodes=%llu depth=%d", mv, forced, searched,
+	      (unsigned long long)nodes, sr.depth);
+}
+
+/* Forced-loss swindle tie-breaking: among tied forced-loss moves, prefer the one surviving most opp replies. */
+static void test_forced_loss_swindle_tiebreak(void)
+{
+	struct gamestate gs;
+	/* White (len 3) at C1 facing S (neck C2, tail C3):
+	 *   - Left (B1): B1 is adjacent to Black's body on B2? No, put White at B1 facing W (neck C1, tail C2):
+	 *     Safe moves for White: A1 (west) or B2 (north).
+	 *   - Black (len 4) at B3 facing S (neck B4, mid B5, tail B6):
+	 *     Black moves: B2 (kills White if White goes B2!), A3 (west), C3 (east).
+	 *   - Block A2 with White's own body? Simpler:
+	 *     Put White (len 3) at A2 facing W (neck B2, tail C2). Safe moves: A1 (south) or A3 (north).
+	 *     Wait: if White is at A1 facing S (neck A2), only 1 safe move.
+	 *     Put White (len 3, health=1!) at B1 facing N (neck B0 impossible).
+	 *     Use health=1 starvation!
+	 *     White (len 3, health=1) at B2 facing N (neck B1, tail C1): safe moves A2, B3, C2.
+	 *     Food at B3 ONLY!
+	 *     Black (len 4, health=80) at B4 facing S (neck B5, mid B6, tail B7):
+	 *       Black legal moves: B3 (eats food & wins H2H vs White!), A4, C4.
+	 *     Now trace ply 1 from White's perspective:
+	 *       - White plays A2 or C2: White starves against ALL 3 Black replies (reply_sum = 3 * (-MATE+1)).
+	 *       - White plays B3: against Black B3 -> White loses H2H (-MATE+1); against Black A4 or C4 ->
+	 *         White eats food (health=100, survives!) -> much higher reply_sum!
+	 *     Against optimal Black (B3), ALL White moves have minimax value = -SCORE_MATE + 1.
+	 *     Swindle tie-breaker MUST pick B3 (the only move that survives if Black slips)! */
+	const enum square w_segs[] = { SQ_B2, SQ_B1, SQ_C1 };
+	const enum square b_segs[] = { SQ_B4, SQ_B5, SQ_B6, SQ_B7 };
+
+	init_gamestate(&gs);
+	make_snake(&gs.white, w_segs, 3, 1, 0);
+	make_snake(&gs.black, b_segs, 4, 80, 0);
+	bb_set_sq(&gs.food, SQ_B3);
+
+	u64 nodes = 0;
+	struct search_result res = iterative_deepening_ex(&gs, 2, nullptr, &nodes, 0);
+	CHECK(res.score == -SCORE_MATE + 1, " expected forced loss -MATE+1, got=%d", res.score);
+	CHECK(res.best_move == SQ_B3, " expected swindle move B3 (%d), got=%d", SQ_B3, res.best_move);
+}
+
 int main(void)
 {
 	init_pseudo_moves();
@@ -2514,6 +2737,11 @@ int main(void)
 	RUN_TEST(test_nnue_v7_features_search_and_load);
 	RUN_TEST(test_nnue_v8_features_search_and_load);
 	RUN_TEST(test_seed_roundtrip_and_live_log);
+	RUN_TEST(test_hash_distinguishes_body_order);
+	RUN_TEST(test_turn0_four_legal_moves);
+	RUN_TEST(test_sim_init_opening_matches_battlesnake);
+	RUN_TEST(test_contempt_budget_and_forced_move);
+	RUN_TEST(test_forced_loss_swindle_tiebreak);
 
 	printf("\n%d/%d tests passed (%d failed)\n", g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);
 	return g_tests_failed ? 1 : 0;

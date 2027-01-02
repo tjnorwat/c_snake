@@ -30,6 +30,7 @@ struct selfplay_cfg {
 	i64 node_limit;
 	u64 seed;
 	u32 game_offset;
+	u64 seed_offset;
 	double open_eps;
 	double mid_eps;
 	const char *out_path;
@@ -67,6 +68,7 @@ static bool parse_args(int argc, char **argv, struct selfplay_cfg *cfg)
 		.node_limit = 0,
 		.seed = 42,
 		.game_offset = 0,
+		.seed_offset = 0,
 		.open_eps = 0.30,
 		.mid_eps = 0.02,
 		.out_path = "data/gen0.bin",
@@ -123,6 +125,8 @@ static bool parse_args(int argc, char **argv, struct selfplay_cfg *cfg)
 			cfg->seed = strtoull(argv[++i], nullptr, 10);
 		else if (strcmp(argv[i], "--game-offset") == 0 && i + 1 < argc)
 			cfg->game_offset = (u32)strtoul(argv[++i], nullptr, 10);
+		else if (strcmp(argv[i], "--seed-offset") == 0 && i + 1 < argc)
+			cfg->seed_offset = strtoull(argv[++i], nullptr, 10);
 		else if (strcmp(argv[i], "--open-eps") == 0 && i + 1 < argc)
 			cfg->open_eps = strtod(argv[++i], nullptr);
 		else if (strcmp(argv[i], "--mid-eps") == 0 && i + 1 < argc)
@@ -136,7 +140,7 @@ static bool parse_args(int argc, char **argv, struct selfplay_cfg *cfg)
 		else {
 			fprintf(stderr,
 				"Usage: %s [--games N] [--depth D] [--out PATH] [--nnue PATH] [--nnue-b PATH]\n"
-				"          [--seed S] [--game-offset K] [--max-turns T] [--nodes N]\n"
+				"          [--seed S] [--game-offset K] [--seed-offset K] [--max-turns T] [--nodes N]\n"
 				"          [--open-noise-turns K] [--open-eps P] [--mid-eps P]\n"
 				"          [--food-boost-chance PCT] [--food-boost-min N]\n"
 				"          [--food-boost-until-len L] [--record-min-len L] [--format v1|v2]\n"
@@ -315,10 +319,10 @@ int main(int argc, char **argv)
 		}
 
 		if (seeds_in) {
-			const struct seed_position *sp = &seeds_in[(size_t)game_id % n_seeds_in];
+			size_t sp_idx = (size_t)((cfg.seed_offset + (u64)game_id) % (u64)n_seeds_in);
+			const struct seed_position *sp = &seeds_in[sp_idx];
 			if (!sim_load_seed(&gs, sp)) {
-				fprintf(stderr, "selfplay: invalid seed position at index %zu\n",
-					(size_t)game_id % n_seeds_in);
+				fprintf(stderr, "selfplay: invalid seed position at index %zu\n", sp_idx);
 				free(buf);
 				free(buf2);
 				free(seed_buf);

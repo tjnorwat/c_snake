@@ -80,7 +80,12 @@ int main(int argc, char **argv)
 			free(net);
 			return 1;
 		}
-		const char *arch = net->arch == NNUE_ARCH_V10  ? "SN10-384" :
+		const char *arch = net->arch == NNUE_ARCH_V15S ? "SN15-256" :
+				   net->arch == NNUE_ARCH_V14S ? "SN14-256" :
+				   net->arch == NNUE_ARCH_V13S ? "SN13-256" :
+				   net->arch == NNUE_ARCH_V12S ? "SN12-256" :
+				   net->arch == NNUE_ARCH_V11S ? "SN11-256" :
+				   net->arch == NNUE_ARCH_V10  ? "SN10-384" :
 				   net->arch == NNUE_ARCH_V10S ? "SN10-256" :
 				   net->arch == NNUE_ARCH_V9   ? "SNN9-384" :
 				   net->arch == NNUE_ARCH_V9S  ? "SNN9-256" :

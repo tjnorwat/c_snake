@@ -4,7 +4,7 @@
 
 #include "position.h"
 
-struct move_list pseudo_moves[SQUARE_NB][DIR_NB];
+struct move_list pseudo_moves[SQUARE_NB][DIR_STATE_NB];
 i32 score_board[SQUARE_NB];
 
 void init_player(struct player *p)
@@ -53,6 +53,15 @@ void init_pseudo_moves(void)
 				m_list->sq[m_list->count++] = (enum square)(sq + dir_delta[cand]);
 			}
 		}
+
+		/* Turn-0 stacked start (no neck direction): all in-bounds orthogonal moves are legal. */
+		m_list = &pseudo_moves[sq][DIR_NONE];
+		m_list->count = 0;
+		for (enum direction cand = DIR_N; cand < DIR_NB; cand++) {
+			if (!can_step_in_dir(sq, cand))
+				continue;
+			m_list->sq[m_list->count++] = (enum square)(sq + dir_delta[cand]);
+		}
 	}
 }
 
@@ -87,6 +96,7 @@ void init_scores(void)
 void set_player_sq(struct player *p, enum square sq)
 {
 	p->head = sq;
+	p->dir = DIR_NONE;
 
 	/* coiled start: ring placeholders; head is not on the body bitboard */
 	p->body_ring[p->ring_head] = sq;
@@ -163,10 +173,11 @@ void undo_turn(struct gamestate *state, const struct undo_turn *u)
 	state->food = u->food;
 }
 
-void gen_legal_moves(const struct gamestate *state, const struct player *self, const struct player *other,
-		     struct move_list *out)
+u8 gen_safe_moves(const struct gamestate *state, const struct player *self, const struct player *other,
+		  struct move_list *out)
 {
-	const struct move_list *pseudo = &pseudo_moves[self->head][self->dir];
+	enum direction d = self->dir < DIR_STATE_NB ? self->dir : DIR_NONE;
+	const struct move_list *pseudo = &pseudo_moves[self->head][d];
 	enum square self_tail = self->body_ring[self->ring_tail];
 	enum square other_tail = other->body_ring[other->ring_tail];
 	bool self_tail_vacates = tail_vacates(self);
@@ -192,9 +203,16 @@ void gen_legal_moves(const struct gamestate *state, const struct player *self, c
 			out->sq[out->count++] = sq;
 	}
 
-	/* no safe squares: still emit pseudos so search can score deaths */
-	if (out->count == 0) {
-		*out = *pseudo;
+	return out->count;
+}
+
+void gen_legal_moves(const struct gamestate *state, const struct player *self, const struct player *other,
+		     struct move_list *out)
+{
+	if (gen_safe_moves(state, self, other, out) == 0) {
+		enum direction d = self->dir < DIR_STATE_NB ? self->dir : DIR_NONE;
+		/* no safe squares: still emit pseudos so search can score deaths */
+		*out = pseudo_moves[self->head][d];
 	}
 }
 
