@@ -265,3 +265,81 @@ Tracks everything **currently active** in the Battlesnake Duels engine (`search`
   - `L1=64, L2=64` alone (`SN13`) mirrors `SN11`: modest endgame edge (`+7.4` / `+4.8`), `-6.5%` NPS (`1.220M` vs `1.307M`), dead heat overall (`49.95%` full-game).
   - Adding **`22` buckets (`SN14`)** drove a clear, statistically significant full-game gain (`+21.7 / +10.4 / +7.8`, **`2,000g` `+11.6 Elo`, `z=+3.12`**) despite `-7.2%` NPS (`1.213M` vs `1.307M`), while `eg>=70` dipped (`-8.7`, `z=-0.71`) due to sparser upper buckets (`62–69: 6.4M`, `70–77: 4.2M`, `78–85: 2.4M`, `86+: 3.9M`; separated upper bins `27k–66k`).
   - **Promoted to default in [main.c](main.c)** (`data/nnue_v14_256_g13all_l74.bin`). Next up: **`gen14` cross-play** anchored on `SN14-256` (rebuild `./selfplay` and `./snake` on Proxmox/contributors for the `selfplay.c` sign fix + `SN12`/`SN13`/`SN14` support; optional quick follow-up later: `32×32 + 22b` to test keeping `SN12`'s speed with `22` buckets).
+
+---
+
+## `gen14` Cross-Play Wave (`138.33M` Corpus, `d=8/10`)
+
+- **Data audit (`data/gen14_approved/`)**:
+  - `221` shards, **`25,868,572` `TRV2` pos**, **`109,702` games**, `4.97 GB`, **`bad=0`** (`my_pc`: `21.69M`, `server`: `4.18M`, `seed_pack`: `901,182` / `3.5%`).
+  - Cross-play mix & score↔outcome correlation (confirms `selfplay.c` fix): `self` (`111` shards, `13.35M`: `even=+0.2231 / odd=+0.2227`), `v12_g13all` (`55` shards, `6.07M`: `+0.2430 / +0.2466`), `v6_g12w` (`55` shards, `6.45M`: `+0.2383 / +0.2416`).
+  - Length mix: `med=38, p90=73, p99=109, max=121` (`w+b>=62`: `19.2%`, `>=70`: `12.3%`, `>=78`: `7.3%`, `>=86`: `4.4%`).
+- **Training** ([train/train_nnue_v12.py](train/train_nnue_v12.py) updated to keep sampling weights, lambdas, `train_bk_cpu`, and `order_cpu` in host RAM + `8M`-chunked `bincount` so `138.33M` pos fits in `12,269 MiB` VRAM; all `max_abs_diff=0`):
+  - `all` (`gen7–14 + eg_d10`, `565` files, `138.33M` pos, `608,109` games; `w=0.08..0.80, eg10=1.80, g14=1.00`, `l74`):
+    - `v14_256_g14all_l74` (`SN14-256`, `64×64, 22b`, `2,094.7s`): `val_loss=0.57519`
+    - `v12_256_g14all_l74` (`SN12-256`, `32×32, 16b`, `1,797.9s`): `val_loss=0.57551`
+  - `s` sliding (`gen10–14 + eg_d10`, `555` files, `118.60M` pos, `481,030` games):
+    - `v14_256_g14s_l74` (`SN14-256`, `64×64, 22b`, `1,796.5s`): `val_loss=0.56888` *(excludes `gen7–9` val)*
+- **`live_games.bin` BCE** (`24,985` pos; `all / mid<40 / eg>=62 / eg>=70`):
+  - `v14_256_g13all_l74` (champ): `0.5897 / 0.6420 / 0.4541 / 0.4736`
+  - `v12_256_g13all_l74`: `0.5883 / 0.6416 / 0.4539 / 0.4781`
+  - `v14_256_g14all_l74`: `0.5899 /` **`0.6402`** `/ 0.4645 / 0.4933`
+  - **`v12_256_g14all_l74`**: **`0.5879`** `/ 0.6422 /` **`0.4417 / 0.4646`**
+  - `v14_256_g14s_l74`: `0.5902 / 0.6427 / 0.4638 / 0.4943`
+- **Benchmarks (vs active champ `v14_256_g13all_l74`)**:
+| Benchmark | `v14_g14all` (`64×64, 22b`, `138.3M`) | `v12_g14all` (`32×32, 16b`, `138.3M`) | `v14_g14s` (`64×64, 22b`, `gen10–14`) |
+| --- | --- | --- | --- |
+| `d=4` (`400g`, `w=20`) | `67W–249D–84L` (`47.88%`, `-14.8`) | `64W–253D–83L` (`47.62%`, `-16.5`) | `53W–245D–102L` (`43.88%`, `-42.8`) |
+| `nodes=16k` (`800g`, `w=20`) | **`75W–662D–63L` (`50.75%`, `+5.2`)** | `74W–629D–97L` (`48.56%`, `-10.0`) | `77W–630D–93L` (`49.00%`, `-6.9`) |
+| `5 ms` real-time (`800g`, `w=8`) | **`87W–629D–84L` (`50.19%`, `+1.2`, `1.232M` / `6,555`)** | `79W–621D–100L` (`48.69%`, `-9.1`, `1.333M` / `7,076`) | `66W–631D–103L` (`47.69%`, `-16.0`, `1.236M` / `6,572`) |
+| **Full-game (`2,000g`)** | `229W–1,540D–231L` (`49.95%`, `-0.3 Elo`) | `217W–1,503D–280L` (`48.42%`, `-10.9 Elo`) | `196W–1,506D–298L` (`47.45%`, `-17.7 Elo`) |
+| `live>=62` (`800g`, `16k/16k`, `4,471` seeds) | `386W–32D–382L` (`50.25%`, `+1.7`) | **`398W–23D–379L` (`51.19%`, `+8.3`)** | `391W–17D–392L` (`49.94%`, `-0.4`) |
+| `eg>=70` (`800g`, `16k/16k`, `3,198` seeds) | **`402W–15D–383L` (`51.19%`, `+8.3`)** | `398W–11D–391L` (`50.44%`, `+3.0`) | `391W–13D–396L` (`49.69%`, `-2.2`) |
+| **Grand total (`3,600g` H2H)** | **`1,017W–1,587D–996L` (`50.29%`, `+2.0 Elo`)** | `1,013W–1,537D–1,050L` (`49.49%`, `-3.6 Elo`) | `978W–1,536D–1,086L` (`48.50%`, `-10.4 Elo`) |
+  - `d=4` 4-way RR cross-matches: `v14_g14all` vs `v12_g14all` `48.6%`, `v14_g14all` vs `v14_g14s` `51.8%`, `v12_g14all` vs `v14_g14s` `51.4%`. Champ `v14_g13` `5 ms` was `1.231M nps` (`6,552` n/mv).
+- **Takeaways**:
+  - **Active champion unchanged**: keep **`data/nnue_v14_256_g13all_l74.bin`** (`v14_g14all` is a statistical tie overall at `+2.0 Elo`, `49.95%` full-game, though `+8.3` on `eg>=70` recovered `SN14`'s endgame dip).
+  - **`SN14` (`64×64, 22b`) beat `SN12` (`32×32, 16b`) again** in full games (`49.95%` vs `48.42%`, **`~+10.6 Elo`** gap, matching `gen13`'s `+11.6` gap!).
+  - **Dropping `gen7–9` (`v14_g14s`) hurt decisively** (`-17.7` full-game, `-42.8` at `d=4`): older `open_noise`/`food_boost` blunder diversity remains essential.
+  - **Self-play data on the current `SN14`/`2,280`-feat/`FT=256` recipe has plateaued** (`gen13`: flat, `gen14`: `+2.0 Elo`). Biggest remaining levers: (1) **`FT=384` `i8`** for the `2,280`-feature frontend (nearly doubled features without growing `FT`), (2) **new `SN15` spatial/topological features** (choke/degree/articulation planes, longer vacate horizons `<=30/<=50`, danger/reach-1..3 maps), (3) **analyze the expanded `24,985`-pos `live_games.bin` losses** (BCE jumped from `0.56` to `0.59` on newer live opponents!).
+
+---
+
+## `SN15-256` Feature Expansion (`2,865` Features, `FT=256 i8`, `64×64, 22b`)
+
+- **Architecture (`NNUE_ARCH_V15S`, magic `SN15`, version `15`, `1,540,952` B)**:
+  - `SN14-256` (`2,280` features, `L1=64/L2=64`, `22` buckets) + **`585` extra spatial/temporal planes**:
+    - `7×7` egocentric `deg_le1` (`2280`), `deg_eq2` (`2329`), `opp_lethal_1` (`2378`), `us_vor3` (`2427`), `them_vor3` (`2476`), `vac_le30` (`2525`), `vac_le50` (`2574`)
+    - Global `us_vac_le20` (`2623`) & `them_vac_le20` (`2744`)
+  - `FT=256 i8` quantized at `V15_FT_QMAX=46` (`FT_CLAMP=0.36`, `665*46+508 = 31,098 < INT16_MAX`, keeps AVX-512 `vpaddb` pairs).
+  - Files: [nnue.h](nnue.h), [nnue.c](nnue.c), [nnue_check.c](nnue_check.c), [train/train_nnue_v15.py](train/train_nnue_v15.py), cache `data/.vac_cache_v15/` (`565` files, `138.33M` pos, `32 B/row`, built in `10.0s`).
+- **Verification**:
+  - `make tools server local && make test` → **`34/34` passed** (ASan + UBSan), zero warnings in `nnue.{h,c}` / `nnue_check.c`.
+  - Synthetic `SN15` (`1,540,952` B) on `512` `live_games.bin` pos (`tot=6..116`, `98` `>=62`, `28` `>=86`, max active `476/483`): **`AVX-512 == AVX2 == scalar == Python` (`max_abs_diff=0`)**; `SN14` regression check `0`.
+  - GPU `V15ExtraEncoder` == NumPy `encode_batch_v15_np`: **bit-exact** across `128` pos × `8` D4 symmetries × `2` color swaps (`2,048` checks).
+  - ASan + UBSan incremental check (`6,157` pos, `100` simulated games): `nnue_update == nnue_refresh == nnue_eval_v5_with_vacate` (`0` mismatches).
+- **Training** (exact `gen7–14 + eg_d10`, `138.33M` pos, `l74`, `seed=42`, `12` ep, `2,347.4s`, `12,269 MiB` VRAM, `12,929 MiB` host RAM vac+vac15+tail):
+  - `data/nnue_v15_256_g14all_l74.bin` (`1,540,952` B): `train_loss=0.55472`, **`val_loss=0.57486`** (**`-0.00033`** vs `v14_256_g14all_l74` `0.57519`), `max_abs_diff=0`.
+- **`live_games.bin` BCE** (`24,985` pos: `all=24,985 / mid<40=13,197 / eg>=62=4,471 / eg>=70=2,958`):
+  - `v14_g13` (champ): `0.5897 / 0.6420 / 0.4541 / 0.4736`
+  - `v14_g14all`: `0.5899 /` **`0.6402`** `/ 0.4645 / 0.4933`
+  - **`v15_g14all`**: **`0.5862`** `/ 0.6431 /` **`0.4417 / 0.4647`** (`-0.0035` all vs champ, `-0.0228 / -0.0286` `eg>=62 / >=70` vs `v14_g14all`).
+- **Throughput**:
+  - Idle `arena --bench` (3× avg): `v14_g13` `1.190M`, `v14_g14all` `1.196M`, `v15_g14all` **`0.957M nps` (`-19.9%` vs `v14_g14all`)**.
+  - `5 ms` arena (`w=8`): `v14_g13` `1.229M` (`6,544` n/mv), `v14_g14all` `1.234M` (`6,568`), `v15_g14all` **`954k` (`5,172`, `-22.7%` vs `v14_g14all`)**.
+- **Benchmarks (`3-way RR` + endgame seed arenas, `w=20` except `5 ms` `w=8`)**:
+| Benchmark | `v15_g14all` vs `v14_g14all` (pure feature A/B) | `v15_g14all` vs `v14_g13` (champ) |
+| --- | --- | --- |
+| `d=4` (`400g`, `--seed 1337`) | `66W–269D–65L` (`50.12%`, `+0.9`) | `63W–243D–94L` (`46.12%`, `-27.0`) |
+| `nodes=16k` (`800g`, `--seed 77777`) | `81W–643D–76L` (`50.31%`, `+2.2`, `avg_turns=200.9`) | `81W–640D–79L` (`50.12%`, `+0.9`, `avg_turns=185.9`) |
+| `live>=62` (`800g`, `16k/16k`, `4,471` seeds) | `393W–23D–384L` (`50.56%`, `+3.9`) | `387W–29D–384L` (`50.19%`, `+1.3`) |
+| `eg>=70` (`800g`, `16k/16k`, `3,198` seeds) | `392W–16D–392L` (`50.00%`, `0.0`) | `383W–17D–400L` (`48.94%`, `-7.4`) |
+| **Equal-node subtotal (`2,800g`)** | **`932W–951D–917L` (`50.27%`, `+1.9 Elo`)** | — |
+| `5 ms` real-time (`800g`, `--seed 772233`) | `76W–627D–97L` (`48.69%`, `-9.1`) | `79W–619D–102L` (`48.56%`, `-10.0`) |
+| **Grand total (`3,600g` H2H)** | `1,008W–1,578D–1,014L` (`49.92%`, `-0.6 Elo`) | `993W–1,548D–1,059L` (`49.08%`, `-6.4 Elo`) |
+  - 3-way RR `v14_g14all` vs `v14_g13`: `d=4` `47.88%`, `16k` `50.75%`, `5 ms` `50.81%` (`2,000g` full-game: `230W–1,548D–222L`, `50.20%`, `+1.4 Elo`; `avg_turns=164.2`).
+- **Takeaways**:
+  - **Active champion unchanged**: keep **`data/nnue_v14_256_g13all_l74.bin`** (do **not** promote `SN15-256`).
+  - `SN15` delivered clean offline gains (`-0.00033` `val_loss`, best `live_games.bin` BCE `0.5862`, and `-0.023` to `-0.029` lower endgame BCE vs `v14_g14all`), and notably produced much longer games (`avg_turns=200.9` vs `164.2`).
+  - However, **equal-node playing strength stayed flat (`+1.9 Elo` over `2,800g`)** while unoptimized leaf cost dropped throughput **`-22.7%`** (`-9.1 Elo` at `5 ms`). Likely bottleneck: squeezing `2,865` features into the same **`FT=256 i8` (`±46` QMAX)** frontend (tighter quantization + redundant planes vs `v6_topo` / `SN12`).
+  - **Next best options**: (1) **`FT=384 i8` on `SN14` (`2,280` feats, `±50` QMAX)** — widens the frontend directly without bloating features or shrinking `FT_QMAX`, (2) **analyze `live_games.bin` blunders** (Option 3: pinpoint whether losses come from search/depth, specific endgame traps, or `contempt=80` rather than eval features), (3) **leaf-optimize `SN15` only if paired with a wider FT**, since `256`-wide `SN15` isn't ahead even at equal nodes.

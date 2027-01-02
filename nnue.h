@@ -50,6 +50,8 @@ constexpr u32 NNUE_V13_MAGIC = 0x33314E53u; /* "SN13" little-endian */
 constexpr u32 NNUE_V13_VERSION = 13u;
 constexpr u32 NNUE_V14_MAGIC = 0x34314E53u; /* "SN14" little-endian */
 constexpr u32 NNUE_V14_VERSION = 14u;
+constexpr u32 NNUE_V15_MAGIC = 0x35314E53u; /* "SN15" little-endian */
+constexpr u32 NNUE_V15_VERSION = 15u;
 
 /* Global feature offsets per perspective ("us" vs "them") — shared by v1 and v2. */
 constexpr i32 NNUE_PLANE_US_HEAD = 0;
@@ -258,6 +260,24 @@ static_assert(NNUE_V12_NUM_FEATURES == 2280);
 
 constexpr i32 NNUE_V12_MAX_LOCAL_ACTIVE = 512;
 
+/* SN15: SN14 (0..2279) + 7x7 geometry/danger/Voronoi-3/vac<=30,50 + global us/them vac<=20. */
+constexpr i32 NNUE_V15_WIN_DEG_LE1 = NNUE_V12_NUM_FEATURES;                       /* 49: empty, <=1 empty nbr */
+constexpr i32 NNUE_V15_WIN_DEG_EQ2 = NNUE_V15_WIN_DEG_LE1 + NNUE_V2_WIN_CELLS;    /* 49: empty, ==2 empty nbr */
+constexpr i32 NNUE_V15_WIN_OPP_LETHAL_1 = NNUE_V15_WIN_DEG_EQ2 + NNUE_V2_WIN_CELLS;/* 49: them step-1 if len>=us */
+constexpr i32 NNUE_V15_WIN_US_VOR3 = NNUE_V15_WIN_OPP_LETHAL_1 + NNUE_V2_WIN_CELLS;/* 49: 3-step empty Voronoi */
+constexpr i32 NNUE_V15_WIN_THEM_VOR3 = NNUE_V15_WIN_US_VOR3 + NNUE_V2_WIN_CELLS;  /* 49: 3-step empty Voronoi */
+constexpr i32 NNUE_V15_WIN_VAC_LE30 = NNUE_V15_WIN_THEM_VOR3 + NNUE_V2_WIN_CELLS; /* 49: 1..30 */
+constexpr i32 NNUE_V15_WIN_VAC_LE50 = NNUE_V15_WIN_VAC_LE30 + NNUE_V2_WIN_CELLS;  /* 49: 1..50 */
+constexpr i32 NNUE_V15_US_VAC_LE20 = NNUE_V15_WIN_VAC_LE50 + NNUE_V2_WIN_CELLS;   /* 121 */
+constexpr i32 NNUE_V15_THEM_VAC_LE20 = NNUE_V15_US_VAC_LE20 + SQUARE_NB;          /* 121 */
+constexpr i32 NNUE_V15_NUM_FEATURES = NNUE_V15_THEM_VAC_LE20 + SQUARE_NB;
+
+static_assert(NNUE_V15_WIN_VAC_LE30 == 2525);
+static_assert(NNUE_V15_US_VAC_LE20 == 2623);
+static_assert(NNUE_V15_NUM_FEATURES == 2865);
+
+constexpr i32 NNUE_V15_MAX_LOCAL_ACTIVE = 640;
+
 constexpr i32 NNUE_MAX_ACTIVE = 320;
 constexpr i32 NNUE_V2_MAX_LOCAL_ACTIVE = 128;
 constexpr i32 NNUE_V3_MAX_LOCAL_ACTIVE = 192;
@@ -324,6 +344,7 @@ enum nnue_arch : u8 {
 	NNUE_ARCH_V12S = 18,/* SNN6 + tail/vacate planes (2280), FT=256 i8, u8 L1=32 dpbusd, 16 buckets */
 	NNUE_ARCH_V13S = 19,/* SN12 feats (2280), FT=256 i8, u8 L1=64/L2=64 dpbusd, 16 buckets */
 	NNUE_ARCH_V14S = 20,/* SN12 feats (2280), FT=256 i8, u8 L1=64/L2=64 dpbusd, 22 buckets */
+	NNUE_ARCH_V15S = 21,/* SN14 + deg/lethal/vor3/vac30,50/gvac20 (2865), FT=256 i8, 64x64, 22b */
 };
 
 struct nnue_header {
@@ -533,6 +554,13 @@ struct nnue_v14s_data {
 	alignas(64) struct nnue_v11s_layer_stack stacks[NNUE_V10_NUM_BUCKETS];
 };
 
+struct nnue_v15s_data {
+	alignas(64) i8 ft_weight[NNUE_V15_NUM_FEATURES][NNUE_FT_SIZE];
+	alignas(64) i16 ft_bias[NNUE_FT_SIZE];
+	alignas(64) i32 psqt_weight[NNUE_V15_NUM_FEATURES][NNUE_V10_NUM_BUCKETS];
+	alignas(64) struct nnue_v11s_layer_stack stacks[NNUE_V10_NUM_BUCKETS];
+};
+
 struct nnue_net {
 	enum nnue_arch arch;
 	union {
@@ -556,14 +584,16 @@ struct nnue_net {
 		struct nnue_v12s_data v12s;
 		struct nnue_v13s_data v13s;
 		struct nnue_v14s_data v14s;
+		struct nnue_v15s_data v15s;
 	};
-	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN14). */
+	/* Runtime-only transposed PSQT [bucket][feature] for L1-friendly leaf gather (SNN6-SN15). */
 	union {
 		alignas(64) i32 v6[NNUE_V6_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 		alignas(64) i32 v7[NNUE_V7_NUM_BUCKETS][NNUE_V7_NUM_FEATURES];
 		alignas(64) i32 v10[NNUE_V10_NUM_BUCKETS][NNUE_V6_NUM_FEATURES];
 		alignas(64) i32 v12[NNUE_V6_NUM_BUCKETS][NNUE_V12_NUM_FEATURES];
 		alignas(64) i32 v14[NNUE_V10_NUM_BUCKETS][NNUE_V12_NUM_FEATURES];
+		alignas(64) i32 v15[NNUE_V10_NUM_BUCKETS][NNUE_V15_NUM_FEATURES];
 	} psqt_t;
 	/* Runtime-only i8 copy of FT weights ([-128,127]) for half-bandwidth AVX-512BW loads (SNN6/SNN7). */
 	union {

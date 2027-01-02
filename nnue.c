@@ -2183,6 +2183,201 @@ static size_t extract_v12_local_with_rows(const struct gamestate *state, int per
 	return n;
 }
 
+struct nnue_v15_vac {
+	struct nnue_v12_vac base;
+	struct bitboard le30;
+	struct bitboard le50;
+};
+
+static inline void compute_v15_vac_from_vac_at(const struct bitboard vac_at[128], u64 used_lo,
+					       struct nnue_v15_vac *v)
+{
+	compute_v12_vac_from_vac_at(vac_at, used_lo, &v->base);
+	struct bitboard le30 = v->base.le20;
+	u64 m = used_lo & 0x000000007FE00000ULL; /* bits 21..30 */
+	while (m) {
+		i32 t = __builtin_ctzll(m);
+		le30.lo |= vac_at[t].lo;
+		le30.hi |= vac_at[t].hi;
+		m &= m - 1;
+	}
+	struct bitboard le50 = le30;
+	m = used_lo & 0x0007FFFF80000000ULL; /* bits 31..50 */
+	while (m) {
+		i32 t = __builtin_ctzll(m);
+		le50.lo |= vac_at[t].lo;
+		le50.hi |= vac_at[t].hi;
+		m &= m - 1;
+	}
+	v->le30 = le30;
+	v->le50 = le50;
+}
+
+static inline void compute_v15_vac_from_array(const struct gamestate *state,
+					      const u8 vacate[SQUARE_NB], struct nnue_v15_vac *v)
+{
+	compute_v12_vac_from_array(state, vacate, &v->base);
+	v->le30 = v->base.le20;
+	v->le50 = v->base.le20;
+	u64 lo = state->white.body.lo | state->black.body.lo;
+	u64 hi = state->white.body.hi | state->black.body.hi;
+	if (state->white.head < SQUARE_NB) {
+		if (state->white.head < 64) lo |= 1ULL << state->white.head;
+		else hi |= 1ULL << (state->white.head - 64);
+	}
+	if (state->black.head < SQUARE_NB) {
+		if (state->black.head < 64) lo |= 1ULL << state->black.head;
+		else hi |= 1ULL << (state->black.head - 64);
+	}
+	while (lo) {
+		i32 sq = __builtin_ctzll(lo);
+		u8 val = vacate[sq];
+		if (val >= 21 && val <= 50) {
+			u64 b = 1ULL << sq;
+			v->le50.lo |= b;
+			if (val <= 30) v->le30.lo |= b;
+		}
+		lo &= lo - 1;
+	}
+	while (hi) {
+		i32 idx = __builtin_ctzll(hi);
+		u8 val = vacate[64 + idx];
+		if (val >= 21 && val <= 50) {
+			u64 b = 1ULL << idx;
+			v->le50.hi |= b;
+			if (val <= 30) v->le30.hi |= b;
+		}
+		hi &= hi - 1;
+	}
+}
+
+static struct nnue_v6_topo compute_v6_topo_and_vac_v15_state(const struct gamestate *state,
+							     struct nnue_v15_vac *vac)
+{
+	struct bitboard u_all = state->white.body;
+	struct bitboard t_all = state->black.body;
+	if (state->white.head < SQUARE_NB)
+		bb_set_sq(&u_all, state->white.head);
+	if (state->black.head < SQUARE_NB)
+		bb_set_sq(&t_all, state->black.head);
+
+	if (((u_all.lo & t_all.lo) | (u_all.hi & t_all.hi)) != 0ULL) {
+		u8 vacate[SQUARE_NB] = { 0 };
+		fill_player_vacate(&state->white, vacate);
+		fill_player_vacate(&state->black, vacate);
+		compute_v15_vac_from_array(state, vacate, vac);
+		return compute_v6_topo(state, &state->white, &state->black, vacate,
+				       player_tail_sq(&state->white), player_tail_sq(&state->black));
+	}
+
+	struct bitboard vac_at[128];
+	u64 used_lo = 0, used_hi = 0;
+	vac_at_add_player_disjoint(&state->white, vac_at, &used_lo, &used_hi);
+	vac_at_add_player_disjoint(&state->black, vac_at, &used_lo, &used_hi);
+	compute_v15_vac_from_vac_at(vac_at, used_lo, vac);
+	return compute_v6_topo_core(state, &state->white, &state->black, vac_at, used_lo, used_hi,
+				    player_tail_sq(&state->white), player_tail_sq(&state->black));
+}
+
+struct nnue_v15_rows {
+	struct nnue_v12_rows base;
+	u16 deg_le1[17], deg_eq2[17];
+	u16 w_vor3[17], b_vor3[17];
+	u16 w_r1[17], b_r1[17];
+	u16 v30[17], v50[17];
+	u64 w20lo, w20hi, b20lo, b20hi;
+};
+
+static inline void init_v15_rows(const struct gamestate *state, const struct nnue_v15_vac *vac,
+				 struct nnue_v15_rows *r)
+{
+	init_v12_rows(state, &vac->base, &r->base);
+	struct bitboard wh = { 0, 0 }, bh = { 0, 0 };
+	u64 occ_lo = state->white.body.lo | state->black.body.lo;
+	u64 occ_hi = state->white.body.hi | state->black.body.hi;
+	if (state->white.head < SQUARE_NB) { bb_set_sq(&wh, state->white.head); occ_lo |= wh.lo; occ_hi |= wh.hi; }
+	if (state->black.head < SQUARE_NB) { bb_set_sq(&bh, state->black.head); occ_lo |= bh.lo; occ_hi |= bh.hi; }
+	struct bitboard empty = { .lo = ~occ_lo, .hi = (~occ_hi) & BB_HI_MASK };
+
+	/* Exact 4-neighbor empty degree masks (no wrap across A/K files). */
+	u64 u_lo = (empty.lo >> 11) | (empty.hi << 53), u_hi = empty.hi >> 11;
+	u64 d_lo = empty.lo << 11, d_hi = ((empty.hi << 11) | (empty.lo >> 53)) & BB_HI_MASK;
+	u64 na_lo = empty.lo & BB_NOT_FILE_A_LO, na_hi = empty.hi & BB_NOT_FILE_A_HI;
+	u64 nk_lo = empty.lo & BB_NOT_FILE_K_LO, nk_hi = empty.hi & BB_NOT_FILE_K_HI;
+	u64 e_lo = (na_lo >> 1) | (na_hi << 63), e_hi = na_hi >> 1;
+	u64 w_lo = nk_lo << 1, w_hi = ((nk_hi << 1) | (nk_lo >> 63)) & BB_HI_MASK;
+
+	u64 c1_lo = u_lo | d_lo, x1_lo = u_lo & d_lo, c2_lo = e_lo | w_lo, x2_lo = e_lo & w_lo;
+	u64 ge2_lo = x1_lo | x2_lo | (c1_lo & c2_lo), ge3_lo = (x1_lo & c2_lo) | (x2_lo & c1_lo);
+	u64 c1_hi = u_hi | d_hi, x1_hi = u_hi & d_hi, c2_hi = e_hi | w_hi, x2_hi = e_hi & w_hi;
+	u64 ge2_hi = x1_hi | x2_hi | (c1_hi & c2_hi), ge3_hi = (x1_hi & c2_hi) | (x2_hi & c1_hi);
+	bb_to_rows11_pad((struct bitboard){ empty.lo & ~ge2_lo, empty.hi & ~ge2_hi }, r->deg_le1);
+	bb_to_rows11_pad((struct bitboard){ empty.lo & ge2_lo & ~ge3_lo, empty.hi & ge2_hi & ~ge3_hi }, r->deg_eq2);
+
+	/* 3-step simultaneous empty-board BFS Voronoi (ties excluded, expanded normally). */
+	struct bitboard we = bb_expand(wh), be = bb_expand(bh);
+	struct bitboard wf = { we.lo & empty.lo, we.hi & empty.hi };
+	struct bitboard bf = { be.lo & empty.lo, be.hi & empty.hi };
+	bb_to_rows11_pad(wf, r->w_r1);
+	bb_to_rows11_pad(bf, r->b_r1);
+	struct bitboard wv = { wf.lo & ~bf.lo, wf.hi & ~bf.hi };
+	struct bitboard bv = { bf.lo & ~wf.lo, bf.hi & ~wf.hi };
+	struct bitboard cl = { wf.lo | bf.lo, wf.hi | bf.hi };
+	for (int st = 1; st < 3; st++) {
+		we = bb_expand(wf);
+		be = bb_expand(bf);
+		wf = (struct bitboard){ we.lo & empty.lo & ~cl.lo, we.hi & empty.hi & ~cl.hi };
+		bf = (struct bitboard){ be.lo & empty.lo & ~cl.lo, be.hi & empty.hi & ~cl.hi };
+		wv.lo |= wf.lo & ~bf.lo; wv.hi |= wf.hi & ~bf.hi;
+		bv.lo |= bf.lo & ~wf.lo; bv.hi |= bf.hi & ~wf.hi;
+		cl.lo |= wf.lo | bf.lo;  cl.hi |= wf.hi | bf.hi;
+	}
+	bb_to_rows11_pad(wv, r->w_vor3);
+	bb_to_rows11_pad(bv, r->b_vor3);
+	bb_to_rows11_pad(vac->le30, r->v30);
+	bb_to_rows11_pad(vac->le50, r->v50);
+	r->w20lo = state->white.body.lo & vac->base.le20.lo;
+	r->w20hi = state->white.body.hi & vac->base.le20.hi;
+	r->b20lo = state->black.body.lo & vac->base.le20.lo;
+	r->b20hi = state->black.body.hi & vac->base.le20.hi;
+}
+
+static size_t extract_v15_local_with_rows(const struct gamestate *state, int perspective,
+					  const struct nnue_v6_topo *topo,
+					  const struct nnue_v15_rows *r,
+					  enum square u_tail, enum square t_tail,
+					  i32 out[NNUE_V15_MAX_LOCAL_ACTIVE])
+{
+	size_t n = extract_v12_local_with_rows(state, perspective, topo, &r->base, u_tail, t_tail, out);
+	const struct player *us = perspective == 0 ? &state->white : &state->black;
+	const struct player *them = perspective == 0 ? &state->black : &state->white;
+
+	if (us->head < SQUARE_NB) {
+		i32 hx = NNUE_SQ_X[us->head];
+		i32 hy = NNUE_SQ_Y[us->head];
+		emit_u64(pack_win7_pad(r->deg_le1, hx, hy), NNUE_V15_WIN_DEG_LE1, out, &n);
+		emit_u64(pack_win7_pad(r->deg_eq2, hx, hy), NNUE_V15_WIN_DEG_EQ2, out, &n);
+		if (them->head < SQUARE_NB && them->length >= us->length) {
+			const u16 *tr1 = perspective == 0 ? r->b_r1 : r->w_r1;
+			emit_u64(pack_win7_pad(tr1, hx, hy), NNUE_V15_WIN_OPP_LETHAL_1, out, &n);
+		}
+		emit_u64(pack_win7_pad(perspective == 0 ? r->w_vor3 : r->b_vor3, hx, hy),
+			 NNUE_V15_WIN_US_VOR3, out, &n);
+		emit_u64(pack_win7_pad(perspective == 0 ? r->b_vor3 : r->w_vor3, hx, hy),
+			 NNUE_V15_WIN_THEM_VOR3, out, &n);
+		emit_u64(pack_win7_pad(r->v30, hx, hy), NNUE_V15_WIN_VAC_LE30, out, &n);
+		emit_u64(pack_win7_pad(r->v50, hx, hy), NNUE_V15_WIN_VAC_LE50, out, &n);
+	}
+	if (perspective == 0) {
+		emit_bb_feats(r->w20lo, r->w20hi, NNUE_V15_US_VAC_LE20, out, &n);
+		emit_bb_feats(r->b20lo, r->b20hi, NNUE_V15_THEM_VAC_LE20, out, &n);
+	} else {
+		emit_bb_feats(r->b20lo, r->b20hi, NNUE_V15_US_VAC_LE20, out, &n);
+		emit_bb_feats(r->w20lo, r->w20hi, NNUE_V15_THEM_VAC_LE20, out, &n);
+	}
+	return n;
+}
+
 static struct nnue_v7_topo compute_v7_topo(const struct gamestate *state, const struct player *us,
 					   const struct player *them, const u8 vacate[SQUARE_NB],
 					   enum square u_tail, enum square t_tail)
@@ -2800,7 +2995,10 @@ static void nnue_refresh_v12_with_tails(const struct nnue_net *net, struct nnue_
 			feats[count++] = NNUE_V12_US_TAIL + (i32)u_tail;
 		if (t_tail < SQUARE_NB)
 			feats[count++] = NNUE_V12_THEM_TAIL + (i32)t_tail;
-		if (net->arch == NNUE_ARCH_V14S) {
+		if (net->arch == NNUE_ARCH_V15S) {
+			apply_ft_deltas_256_i8_raw(net->v15s.ft_weight, acc->v[p], net->v15s.ft_bias, nullptr, 0, feats, count);
+			apply_psqt_deltas_22_raw(net->v15s.psqt_weight, acc->psqt[p], nullptr, nullptr, 0, feats, count);
+		} else if (net->arch == NNUE_ARCH_V14S) {
 			apply_ft_deltas_256_i8_raw(net->v14s.ft_weight, acc->v[p], net->v14s.ft_bias, nullptr, 0, feats, count);
 			apply_psqt_deltas_22_raw(net->v14s.psqt_weight, acc->psqt[p], nullptr, nullptr, 0, feats, count);
 		} else if (net->arch == NNUE_ARCH_V13S) {
@@ -2817,7 +3015,8 @@ void nnue_refresh(const struct nnue_net *net, struct nnue_accumulator *acc, cons
 {
 	i32 feats[NNUE_MAX_ACTIVE];
 
-	if (net->arch == NNUE_ARCH_V12S || net->arch == NNUE_ARCH_V13S || net->arch == NNUE_ARCH_V14S) {
+	if (net->arch == NNUE_ARCH_V12S || net->arch == NNUE_ARCH_V13S ||
+	    net->arch == NNUE_ARCH_V14S || net->arch == NNUE_ARCH_V15S) {
 		nnue_refresh_v12_with_tails(net, acc, state, player_tail_sq(&state->white),
 					    player_tail_sq(&state->black));
 		return;
@@ -2970,7 +3169,8 @@ void nnue_update(const struct nnue_net *net, struct nnue_accumulator *dst,
 			 net->arch == NNUE_ARCH_V9 || net->arch == NNUE_ARCH_V9S ||
 			 net->arch == NNUE_ARCH_V10 || net->arch == NNUE_ARCH_V10S ||
 			 net->arch == NNUE_ARCH_V11S || net->arch == NNUE_ARCH_V12S ||
-			 net->arch == NNUE_ARCH_V13S || net->arch == NNUE_ARCH_V14S;
+			 net->arch == NNUE_ARCH_V13S || net->arch == NNUE_ARCH_V14S ||
+			 net->arch == NNUE_ARCH_V15S;
 
 	for (int p = 0; p < 2; p++) {
 		const struct player *pu = p == 0 ? &prev->white : &prev->black;
@@ -3030,7 +3230,8 @@ void nnue_update(const struct nnue_net *net, struct nnue_accumulator *dst,
 					    rem, &n_rem, add, &n_add);
 		}
 
-		if (net->arch == NNUE_ARCH_V12S || net->arch == NNUE_ARCH_V13S || net->arch == NNUE_ARCH_V14S) {
+		if (net->arch == NNUE_ARCH_V12S || net->arch == NNUE_ARCH_V13S ||
+		    net->arch == NNUE_ARCH_V14S || net->arch == NNUE_ARCH_V15S) {
 			enum square put = player_tail_sq(pu), cut = player_tail_sq(cu);
 			enum square ptt = player_tail_sq(pt), ctt = player_tail_sq(ct);
 			collect_scalar_diff(put < SQUARE_NB ? NNUE_V12_US_TAIL + (i32)put : -1,
@@ -3039,7 +3240,10 @@ void nnue_update(const struct nnue_net *net, struct nnue_accumulator *dst,
 			collect_scalar_diff(ptt < SQUARE_NB ? NNUE_V12_THEM_TAIL + (i32)ptt : -1,
 					    ctt < SQUARE_NB ? NNUE_V12_THEM_TAIL + (i32)ctt : -1,
 					    rem, &n_rem, add, &n_add);
-			if (net->arch == NNUE_ARCH_V14S) {
+			if (net->arch == NNUE_ARCH_V15S) {
+				apply_ft_deltas_256_i8_raw(net->v15s.ft_weight, dst->v[p], src->v[p], rem, n_rem, add, n_add);
+				apply_psqt_deltas_22_raw(net->v15s.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
+			} else if (net->arch == NNUE_ARCH_V14S) {
 				apply_ft_deltas_256_i8_raw(net->v14s.ft_weight, dst->v[p], src->v[p], rem, n_rem, add, n_add);
 				apply_psqt_deltas_22_raw(net->v14s.psqt_weight, dst->psqt[p], src->psqt[p], rem, n_rem, add, n_add);
 			} else if (net->arch == NNUE_ARCH_V13S) {
@@ -4723,11 +4927,129 @@ static i32 eval_v12s_with_topo(const i8 ft_weight[NNUE_V12_NUM_FEATURES][NNUE_FT
 		       : eval_v8s_head_avx512(stack, a0, pdiff);
 }
 
+static i32 eval_v15s_with_topo(const i8 ft_weight[NNUE_V15_NUM_FEATURES][NNUE_FT_SIZE],
+			       bool ft_le63,
+			       const struct nnue_v11s_layer_stack *stack64,
+			       const i32 *pt, i32 bucket,
+			       const struct nnue_accumulator *acc,
+			       const struct gamestate *state, const struct nnue_v6_topo *topo_w,
+			       const struct nnue_v15_vac *vac,
+			       enum square w_tail, enum square b_tail)
+{
+	const __m512i zero = _mm512_setzero_si512();
+	const __m512i qa = _mm512_set1_epi16((i16)NNUE_QA);
+	alignas(64) u8 a0[NNUE_V2_L1_IN];
+	struct nnue_v15_rows rows;
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	init_v15_rows(state, vac, &rows);
+
+	for (int p = 0; p < 2; p++) {
+		i32 local[NNUE_V15_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		enum square u_tail = p == 0 ? w_tail : b_tail;
+		enum square t_tail = p == 0 ? b_tail : w_tail;
+		size_t n_local = extract_v15_local_with_rows(state, p, &tp, &rows, u_tail, t_tail, local);
+
+		const i16 *src = acc->v[p];
+		__m512i r0 = _mm512_loadu_si512((const __m512i *)(src + 0));
+		__m512i r1 = _mm512_loadu_si512((const __m512i *)(src + 32));
+		__m512i r2 = _mm512_loadu_si512((const __m512i *)(src + 64));
+		__m512i r3 = _mm512_loadu_si512((const __m512i *)(src + 96));
+		__m512i r4 = _mm512_loadu_si512((const __m512i *)(src + 128));
+		__m512i r5 = _mm512_loadu_si512((const __m512i *)(src + 160));
+		__m512i r6 = _mm512_loadu_si512((const __m512i *)(src + 192));
+		__m512i r7 = _mm512_loadu_si512((const __m512i *)(src + 224));
+		i32 ps = psqt_sum[p];
+		size_t k = 0;
+
+		if (ft_le63) {
+			for (; k + 3 < n_local; k += 4) {
+				i32 f0 = local[k], f1 = local[k + 1], f2 = local[k + 2], f3 = local[k + 3];
+				const i8 *c0 = ft_weight[f0], *c1 = ft_weight[f1];
+				const i8 *c2 = ft_weight[f2], *c3 = ft_weight[f3];
+				ps += pt[f0] + pt[f1] + pt[f2] + pt[f3];
+				V12_ADD_I8_PAIR(r0, c0, c1, 0);   V12_ADD_I8_PAIR(r0, c2, c3, 0);
+				V12_ADD_I8_PAIR(r1, c0, c1, 32);  V12_ADD_I8_PAIR(r1, c2, c3, 32);
+				V12_ADD_I8_PAIR(r2, c0, c1, 64);  V12_ADD_I8_PAIR(r2, c2, c3, 64);
+				V12_ADD_I8_PAIR(r3, c0, c1, 96);  V12_ADD_I8_PAIR(r3, c2, c3, 96);
+				V12_ADD_I8_PAIR(r4, c0, c1, 128); V12_ADD_I8_PAIR(r4, c2, c3, 128);
+				V12_ADD_I8_PAIR(r5, c0, c1, 160); V12_ADD_I8_PAIR(r5, c2, c3, 160);
+				V12_ADD_I8_PAIR(r6, c0, c1, 192); V12_ADD_I8_PAIR(r6, c2, c3, 192);
+				V12_ADD_I8_PAIR(r7, c0, c1, 224); V12_ADD_I8_PAIR(r7, c2, c3, 224);
+			}
+			if (k + 1 < n_local) {
+				i32 f0 = local[k], f1 = local[k + 1];
+				const i8 *c0 = ft_weight[f0], *c1 = ft_weight[f1];
+				ps += pt[f0] + pt[f1];
+				V12_ADD_I8_PAIR(r0, c0, c1, 0);
+				V12_ADD_I8_PAIR(r1, c0, c1, 32);
+				V12_ADD_I8_PAIR(r2, c0, c1, 64);
+				V12_ADD_I8_PAIR(r3, c0, c1, 96);
+				V12_ADD_I8_PAIR(r4, c0, c1, 128);
+				V12_ADD_I8_PAIR(r5, c0, c1, 160);
+				V12_ADD_I8_PAIR(r6, c0, c1, 192);
+				V12_ADD_I8_PAIR(r7, c0, c1, 224);
+				k += 2;
+			}
+		} else {
+			for (; k + 1 < n_local; k += 2) {
+				i32 f0 = local[k], f1 = local[k + 1];
+				const i8 *c0 = ft_weight[f0], *c1 = ft_weight[f1];
+				ps += pt[f0] + pt[f1];
+				r0 = _mm512_add_epi16(r0, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 0))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 0)))));
+				r1 = _mm512_add_epi16(r1, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 32))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 32)))));
+				r2 = _mm512_add_epi16(r2, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 64))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 64)))));
+				r3 = _mm512_add_epi16(r3, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 96))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 96)))));
+				r4 = _mm512_add_epi16(r4, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 128))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 128)))));
+				r5 = _mm512_add_epi16(r5, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 160))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 160)))));
+				r6 = _mm512_add_epi16(r6, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 192))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 192)))));
+				r7 = _mm512_add_epi16(r7, _mm512_add_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c0 + 224))), _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(c1 + 224)))));
+			}
+		}
+		for (; k < n_local; k++) {
+			i32 fi = local[k];
+			const i8 *col = ft_weight[fi];
+			ps += pt[fi];
+			r0 = _mm512_add_epi16(r0, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 0))));
+			r1 = _mm512_add_epi16(r1, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 32))));
+			r2 = _mm512_add_epi16(r2, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 64))));
+			r3 = _mm512_add_epi16(r3, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 96))));
+			r4 = _mm512_add_epi16(r4, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 128))));
+			r5 = _mm512_add_epi16(r5, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 160))));
+			r6 = _mm512_add_epi16(r6, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 192))));
+			r7 = _mm512_add_epi16(r7, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i *)(col + 224))));
+		}
+		psqt_sum[p] = ps;
+
+		u8 *dst = a0 + p * NNUE_V2_PAIR_OUT;
+		r0 = _mm512_min_epi16(_mm512_max_epi16(r0, zero), qa); r4 = _mm512_min_epi16(_mm512_max_epi16(r4, zero), qa);
+		r1 = _mm512_min_epi16(_mm512_max_epi16(r1, zero), qa); r5 = _mm512_min_epi16(_mm512_max_epi16(r5, zero), qa);
+		r2 = _mm512_min_epi16(_mm512_max_epi16(r2, zero), qa); r6 = _mm512_min_epi16(_mm512_max_epi16(r6, zero), qa);
+		r3 = _mm512_min_epi16(_mm512_max_epi16(r3, zero), qa); r7 = _mm512_min_epi16(_mm512_max_epi16(r7, zero), qa);
+		_mm256_storeu_si256((__m256i *)(dst + 0), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r0, r4), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 32), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r1, r5), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 64), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r2, r6), 7)));
+		_mm256_storeu_si256((__m256i *)(dst + 96), _mm512_cvtepi16_epi8(_mm512_srli_epi16(_mm512_mullo_epi16(r3, r7), 7)));
+	}
+
+	return eval_v11s_head_avx512(stack64, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
 #undef V12_ADD_I8_PAIR
 
 i32 nnue_eval_from_acc(const struct nnue_net *net, const struct nnue_accumulator *acc,
 		       const struct gamestate *state)
 {
+	if (net->arch == NNUE_ARCH_V15S) {
+		struct nnue_v15_vac vac;
+		struct nnue_v6_topo topo_w = compute_v6_topo_and_vac_v15_state(state, &vac);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return eval_v15s_with_topo(net->v15s.ft_weight, net->v12_ft_le63,
+					   &net->v15s.stacks[bucket],
+					   net->psqt_t.v15[bucket], bucket, acc, state, &topo_w, &vac,
+					   player_tail_sq(&state->white), player_tail_sq(&state->black));
+	}
 	if (net->arch == NNUE_ARCH_V14S) {
 		struct nnue_v12_vac vac;
 		struct nnue_v6_topo topo_w = compute_v6_topo_and_vac_state(state, &vac);
@@ -5457,9 +5779,50 @@ static i32 eval_v12s_with_topo(const i8 ft_weight[NNUE_V12_NUM_FEATURES][NNUE_FT
 		       : eval_v8s_head_avx2(stack, a0, pdiff);
 }
 
+static i32 eval_v15s_with_topo(const i8 ft_weight[NNUE_V15_NUM_FEATURES][NNUE_FT_SIZE],
+			       bool ft_le63,
+			       const struct nnue_v11s_layer_stack *stack64,
+			       const i32 *pt, i32 bucket,
+			       const struct nnue_accumulator *acc,
+			       const struct gamestate *state, const struct nnue_v6_topo *topo_w,
+			       const struct nnue_v15_vac *vac,
+			       enum square w_tail, enum square b_tail)
+{
+	(void)ft_le63;
+	alignas(32) u8 a0[NNUE_V2_L1_IN];
+	struct nnue_v15_rows rows;
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	init_v15_rows(state, vac, &rows);
+
+	for (int p = 0; p < 2; p++) {
+		i16 full[NNUE_FT_SIZE];
+		i32 local[NNUE_V15_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		enum square u_tail = p == 0 ? w_tail : b_tail;
+		enum square t_tail = p == 0 ? b_tail : w_tail;
+		size_t n_local = extract_v15_local_with_rows(state, p, &tp, &rows, u_tail, t_tail, local);
+
+		apply_ft_deltas_256_i8_raw(ft_weight, full, acc->v[p], nullptr, 0, local, n_local);
+		for (size_t k = 0; k < n_local; k++)
+			psqt_sum[p] += pt[local[k]];
+		pairwise_u8_avx2(a0 + p * NNUE_V2_PAIR_OUT, full, NNUE_V2_PAIR_OUT);
+	}
+	return eval_v11s_head_avx2(stack64, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
 i32 nnue_eval_from_acc(const struct nnue_net *net, const struct nnue_accumulator *acc,
 		       const struct gamestate *state)
 {
+	if (net->arch == NNUE_ARCH_V15S) {
+		struct nnue_v15_vac vac;
+		struct nnue_v6_topo topo_w = compute_v6_topo_and_vac_v15_state(state, &vac);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return eval_v15s_with_topo(net->v15s.ft_weight, net->v12_ft_le63,
+					   &net->v15s.stacks[bucket],
+					   net->psqt_t.v15[bucket], bucket, acc, state, &topo_w, &vac,
+					   player_tail_sq(&state->white), player_tail_sq(&state->black));
+	}
 	if (net->arch == NNUE_ARCH_V14S) {
 		struct nnue_v12_vac vac;
 		struct nnue_v6_topo topo_w = compute_v6_topo_and_vac_state(state, &vac);
@@ -6181,9 +6544,56 @@ static i32 eval_v12s_with_topo(const i8 ft_weight[NNUE_V12_NUM_FEATURES][NNUE_FT
 		       : eval_v8s_head_scalar(stack, a0, pdiff);
 }
 
+static i32 eval_v15s_with_topo(const i8 ft_weight[NNUE_V15_NUM_FEATURES][NNUE_FT_SIZE],
+			       bool ft_le63,
+			       const struct nnue_v11s_layer_stack *stack64,
+			       const i32 *pt, i32 bucket,
+			       const struct nnue_accumulator *acc,
+			       const struct gamestate *state, const struct nnue_v6_topo *topo_w,
+			       const struct nnue_v15_vac *vac,
+			       enum square w_tail, enum square b_tail)
+{
+	(void)ft_le63;
+	u8 a0[NNUE_V2_L1_IN];
+	struct nnue_v15_rows rows;
+	i32 psqt_sum[2] = { acc->psqt[0][bucket], acc->psqt[1][bucket] };
+
+	init_v15_rows(state, vac, &rows);
+
+	for (int p = 0; p < 2; p++) {
+		i16 full[NNUE_FT_SIZE];
+		i32 local[NNUE_V15_MAX_LOCAL_ACTIVE];
+		struct nnue_v6_topo tp = p == 0 ? *topo_w : swap_v6_topo(topo_w);
+		enum square u_tail = p == 0 ? w_tail : b_tail;
+		enum square t_tail = p == 0 ? b_tail : w_tail;
+		size_t n_local = extract_v15_local_with_rows(state, p, &tp, &rows, u_tail, t_tail, local);
+
+		apply_ft_deltas_256_i8_raw(ft_weight, full, acc->v[p], nullptr, 0, local, n_local);
+		for (size_t k = 0; k < n_local; k++)
+			psqt_sum[p] += pt[local[k]];
+
+		for (i32 i = 0; i < NNUE_V2_PAIR_OUT; i++) {
+			i32 lo = clamp_i32((i32)full[i], 0, NNUE_QA);
+			i32 hi = clamp_i32((i32)full[NNUE_V2_PAIR_OUT + i], 0, NNUE_QA);
+			a0[p * NNUE_V2_PAIR_OUT + i] = (u8)((lo * hi) >> 7);
+		}
+	}
+
+	return eval_v11s_head_scalar(stack64, a0, (psqt_sum[0] - psqt_sum[1]) / 2);
+}
+
 i32 nnue_eval_from_acc(const struct nnue_net *net, const struct nnue_accumulator *acc,
 		       const struct gamestate *state)
 {
+	if (net->arch == NNUE_ARCH_V15S) {
+		struct nnue_v15_vac vac;
+		struct nnue_v6_topo topo_w = compute_v6_topo_and_vac_v15_state(state, &vac);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return eval_v15s_with_topo(net->v15s.ft_weight, net->v12_ft_le63,
+					   &net->v15s.stacks[bucket],
+					   net->psqt_t.v15[bucket], bucket, acc, state, &topo_w, &vac,
+					   player_tail_sq(&state->white), player_tail_sq(&state->black));
+	}
 	if (net->arch == NNUE_ARCH_V14S) {
 		struct nnue_v12_vac vac;
 		struct nnue_v6_topo topo_w = compute_v6_topo_and_vac_state(state, &vac);
@@ -6281,6 +6691,18 @@ i32 nnue_eval_v5_with_vacate(const struct nnue_net *net, const struct gamestate 
 			     const u8 vacate[SQUARE_NB], enum square w_tail, enum square b_tail)
 {
 	struct nnue_accumulator acc;
+	if (net->arch == NNUE_ARCH_V15S) {
+		struct nnue_v6_topo topo_w = compute_v6_topo(state, &state->white, &state->black,
+							     vacate, w_tail, b_tail);
+		struct nnue_v15_vac vac;
+		nnue_refresh_v12_with_tails(net, &acc, state, w_tail, b_tail);
+		compute_v15_vac_from_array(state, vacate, &vac);
+		i32 bucket = nnue_v10_bucket(state, topo_w.tv_separated);
+		return eval_v15s_with_topo(net->v15s.ft_weight, net->v12_ft_le63,
+					   &net->v15s.stacks[bucket],
+					   net->psqt_t.v15[bucket], bucket, &acc, state, &topo_w, &vac,
+					   w_tail, b_tail);
+	}
 	if (net->arch == NNUE_ARCH_V12S || net->arch == NNUE_ARCH_V13S || net->arch == NNUE_ARCH_V14S) {
 		struct nnue_v6_topo topo_w = compute_v6_topo(state, &state->white, &state->black,
 							     vacate, w_tail, b_tail);
@@ -6405,7 +6827,21 @@ void nnue_prepare_psqt(struct nnue_net *net)
 
 	net->ft_i8_ready = false;
 	net->v12_ft_le63 = false;
-	if (net->arch == NNUE_ARCH_V14S) {
+	if (net->arch == NNUE_ARCH_V15S) {
+		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
+			for (i32 f = 0; f < NNUE_V15_NUM_FEATURES; f++)
+				net->psqt_t.v15[b][f] = net->v15s.psqt_weight[f][b];
+		bool le63 = true;
+		for (i32 f = 0; f < NNUE_V15_NUM_FEATURES && le63; f++)
+			for (i32 i = 0; i < NNUE_FT_SIZE; i++) {
+				i8 w = net->v15s.ft_weight[f][i];
+				if (w > 63 || w < -63) {
+					le63 = false;
+					break;
+				}
+			}
+		net->v12_ft_le63 = le63;
+	} else if (net->arch == NNUE_ARCH_V14S) {
 		for (i32 b = 0; b < NNUE_V10_NUM_BUCKETS; b++)
 			for (i32 f = 0; f < NNUE_V12_NUM_FEATURES; f++)
 				net->psqt_t.v14[b][f] = net->v14s.psqt_weight[f][b];
@@ -6564,6 +7000,28 @@ bool nnue_load(struct nnue_net *net, const char *path)
 
 	if (fread(&h, sizeof(h), 1, fp) != 1)
 		goto done;
+
+	if (h.magic == NNUE_V15_MAGIC && h.version == NNUE_V15_VERSION &&
+	    h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&
+	    h.num_features == (u32)NNUE_V15_NUM_FEATURES && h.ft_size == (u32)NNUE_FT_SIZE &&
+	    h.l1_size == (u32)NNUE_V11_L1_SIZE && h.l2_size == (u32)NNUE_V11_L2_SIZE &&
+	    h.qa == (u32)NNUE_QA && h.qb == (u32)NNUE_QB &&
+	    h.eval_scale == (u32)NNUE_EVAL_SCALE) {
+		net->arch = NNUE_ARCH_V15S;
+		if (fread(net->v15s.ft_weight, sizeof(net->v15s.ft_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v15s.ft_bias, sizeof(net->v15s.ft_bias), 1, fp) != 1)
+			goto done;
+		if (fread(net->v15s.psqt_weight, sizeof(net->v15s.psqt_weight), 1, fp) != 1)
+			goto done;
+		if (fread(net->v15s.stacks, sizeof(net->v15s.stacks), 1, fp) != 1)
+			goto done;
+		if (fgetc(fp) != EOF)
+			goto done;
+		nnue_prepare_psqt(net);
+		ok = true;
+		goto done;
+	}
 
 	if (h.magic == NNUE_V14_MAGIC && h.version == NNUE_V14_VERSION &&
 	    h.num_buckets == (u32)NNUE_V10_NUM_BUCKETS &&

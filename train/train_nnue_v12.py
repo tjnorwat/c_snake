@@ -426,8 +426,9 @@ def stream_load_v12(
     train_tail_cpu = np.empty((n_train, 2), dtype=np.uint8)
     val_tail_cpu = np.empty((n_val, 2), dtype=np.uint8)
 
-    train_fw_t = torch.empty(n_train, dtype=torch.float64, device=device)
-    train_lam_t = torch.empty(n_train, dtype=torch.float32, device=device)
+    # Keep sampling weights & train lambdas on host RAM so 138M+ pos corpora fit in 16 GiB VRAM.
+    train_fw_t = torch.empty(n_train, dtype=torch.float64, device="cpu")
+    train_lam_t = torch.empty(n_train, dtype=torch.float32, device="cpu")
     val_lam_t = torch.empty(n_val, dtype=torch.float32, device=device)
 
     tr_cur = va_cur = topo_hits = vac_hits = 0
@@ -738,29 +739,32 @@ def main() -> None:
         f"train={n_train} val={n_val} games={st['n_games']} bucket_power={args.bucket_power}"
     )
 
-    b_len_bin_t = ((train_gpu["w_len"].to(torch.int16) + train_gpu["b_len"].to(torch.int16) - 6) // 8).clamp_(0, len_bins - 1).to(torch.uint8)
-    train_bk_t = torch.where(train_gpu["topo"][17], b_len_bin_t + len_bins, b_len_bin_t)
-    del b_len_bin_t
-    bk_counts_t = torch.bincount(train_bk_t.to(torch.int64), minlength=num_buckets)
+    train_bk_cpu = torch.empty(n_train, dtype=torch.uint8, device="cpu")
+    bk_counts_t = torch.zeros(num_buckets, dtype=torch.int64, device="cpu")
+    for _s in range(0, n_train, 8_000_000):
+        _e = min(n_train, _s + 8_000_000)
+        _lb = ((train_gpu["w_len"][_s:_e].to(torch.int16) + train_gpu["b_len"][_s:_e].to(torch.int16) - 6) // 8).clamp_(0, len_bins - 1).to(torch.uint8)
+        _bk = torch.where(train_gpu["topo"][17][_s:_e], _lb + len_bins, _lb).cpu()
+        train_bk_cpu[_s:_e] = _bk
+        bk_counts_t += torch.bincount(_bk.to(torch.int64), minlength=num_buckets)
     print(f"  train {num_buckets}-bucket counts:", bk_counts_t.tolist())
 
     sample_w_t = st.pop("train_fw_t")
     if args.bucket_power > 0.0:
         bk_f = bk_counts_t.to(torch.float64)
-        w_bk_t = torch.where(bk_counts_t > 0, bk_f.pow(-args.bucket_power), torch.zeros_like(bk_f))
+        w_bk_cpu = torch.where(bk_counts_t > 0, bk_f.pow(-args.bucket_power), torch.zeros_like(bk_f))
         for _s in range(0, n_train, 8_000_000):
             _e = min(n_train, _s + 8_000_000)
-            sample_w_t[_s:_e].mul_(w_bk_t[train_bk_t[_s:_e].to(torch.int64)])
-        del w_bk_t
+            sample_w_t[_s:_e].mul_(w_bk_cpu[train_bk_cpu[_s:_e].to(torch.int64)])
+        del w_bk_cpu
     sample_cdf = None
     if (args.bucket_power > 0.0) or (len(set(d_weights)) > 1):
         sample_w_t.div_(sample_w_t.sum())
         torch.cumsum(sample_w_t, dim=0, out=sample_w_t)
         sample_w_t[-1] = 1.0
-        sample_cdf = sample_w_t
-    else:
-        del sample_w_t
-    del train_bk_t, st
+        sample_cdf = sample_w_t.numpy()
+    del sample_w_t
+    del train_bk_cpu, st
     torch.cuda.empty_cache()
 
     enc = V12ExtraEncoder(V6GpuEncoder(device, torch))
@@ -774,24 +778,23 @@ def main() -> None:
     best_state = None
     t0 = time.monotonic()
 
+    sample_rng = np.random.default_rng(args.seed + 1000)
     for epoch in range(1, args.epochs + 1):
         model.train()
         if sample_cdf is not None:
-            order_t = torch.empty(n_train, dtype=torch.int32, device=device)
+            order_cpu = np.empty(n_train, dtype=np.int32)
             for _s in range(0, n_train, 8_000_000):
                 _e = min(n_train, _s + 8_000_000)
-                _u = torch.rand(_e - _s, dtype=torch.float64, device=device)
-                order_t[_s:_e].copy_(torch.searchsorted(sample_cdf, _u).clamp_(0, n_train - 1).to(torch.int32))
-            del _u
+                _u = sample_rng.random(_e - _s, dtype=np.float64)
+                order_cpu[_s:_e] = np.clip(np.searchsorted(sample_cdf, _u), 0, n_train - 1).astype(np.int32)
         else:
-            order_t = torch.randperm(n_train, device=device).to(torch.int32)
-        order_cpu = order_t.cpu().numpy()
+            order_cpu = sample_rng.permutation(n_train).astype(np.int32)
         loss_sum_t = torch.zeros((), dtype=torch.float64, device=device)
 
         for start in range(0, n_train, args.batch_size):
             end = min(n_train, start + args.batch_size)
-            idx_t = order_t[start:end].to(torch.int64)
             idx_c = order_cpu[start:end]
+            idx_t = torch.from_numpy(idx_c.astype(np.int64)).to(device, non_blocking=True)
             bsz = end - start
             syms_t = torch.randint(0, 8, (bsz,), device=device)
             swaps_t = torch.rand((bsz,), device=device) < 0.5
@@ -800,7 +803,7 @@ def main() -> None:
             )
             wdl_t = (out_t + 1.0) * 0.5
             eval_p_t = torch.sigmoid(score_t / float(EVAL_SCALE))
-            lam_t = train_lam_t[idx_t]
+            lam_t = train_lam_t[torch.from_numpy(idx_c.astype(np.int64))].to(device, non_blocking=True)
             target_t = lam_t * eval_p_t + (1.0 - lam_t) * wdl_t
 
             opt.zero_grad(set_to_none=True)
